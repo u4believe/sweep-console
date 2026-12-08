@@ -226,38 +226,42 @@ export async function verifyKybPresentation(presentationJson: string, challenge:
   } catch (e) {
     throw new KybRefusal(`The credential could not be confirmed on-chain: ${String(e)}`, "onchain");
   }
-  const ACTIVE = 0; // CIS4.CredentialStatus.Active
-  if (publicData.some((p) => p.status !== ACTIVE)) {
-    /**
-     * Say WHICH credential, and its dates.
-     *
-     * This said only "expired, revoked or not yet active", and the first time
-     * it fired the account the merchant checked was valid until 2036. The
-     * wallet lets you pick which account answers a proof request, so the
-     * rejected credential can belong to a different account than the one
-     * you are looking at — and without the account and its validity window
-     * in the message there is no way to tell which.
-     */
-    const status = ["active", "revoked", "expired", "not yet active"][publicData[0]!.status] ?? "inactive";
-    let detail = "";
-    try {
-      const credId = String(cred.credentialSubject.id).split(":").pop() ?? "";
-      const info = await client.getAccountInfo(sdk.CredentialRegistrationId.fromHexString(credId), block);
-      const c = Object.values(info.accountCredentials).find(
-        (x) => (x.value.type === "initial" ? x.value.contents.regId : x.value.contents.credId) === credId,
-      );
-      const pol = (c?.value.contents as { policy?: { createdAt: string; validTo: string } } | undefined)?.policy;
-      const ym = (v: string) => `${v.slice(0, 4)}-${v.slice(4)}`;
-      const { blockSlotTime } = await client.getBlockInfo(block);
-      detail =
-        ` It came from account ${String(info.accountAddress)}` +
-        (pol ? `, whose identity is valid from ${ym(pol.createdAt)} to ${ym(pol.validTo)}` : "") +
-        `; checked at ${blockSlotTime.toISOString().slice(0, 16)}Z.` +
-        ` If that is not the account you meant, choose the right one when the wallet asks.`;
-    } catch {
-      /* the plain message still stands */
-    }
-    throw new KybRefusal(`This company credential is ${status}.${detail}`, "credential_inactive");
+  /**
+   * Validity, computed HERE with the protocol's meaning — not the SDK's status.
+   *
+   * concordium-base defines `validTo` as "the latest month and year where the
+   * credential is still valid": inclusive. The SDK's verifyCredentialMetadata
+   * turns it into the FIRST instant of that month (`new Date(year, month)`)
+   * and calls the credential expired once that has passed — so an identity
+   * valid "to 2026-12" was refused as expired on 8 December. Test IDP
+   * (Business) issues identities valid for the current month only, so every
+   * one of them failed on the day it was made.
+   *
+   * Account credentials have no revocation in this sense (that is a CIS-4
+   * notion for web3 credentials, which this verifier does not accept), so the
+   * window is the whole of it. Computed in UTC, which the SDK also did not.
+   */
+  const credIdForWindow = String(cred.credentialSubject.id).split(":").pop() ?? "";
+  const holder = await client.getAccountInfo(sdk.CredentialRegistrationId.fromHexString(credIdForWindow), block);
+  const holderCred = Object.values(holder.accountCredentials).find(
+    (x) => (x.value.type === "initial" ? x.value.contents.regId : x.value.contents.credId) === credIdForWindow,
+  );
+  const policy = (holderCred?.value.contents as { policy?: { createdAt: string; validTo: string } } | undefined)?.policy;
+  if (!policy) {
+    throw new KybRefusal("The credential's validity could not be read from the chain.", "onchain");
+  }
+  const { blockSlotTime } = await client.getBlockInfo(block);
+  const window = credentialWindow(policy);
+  const ym = (v: string) => `${v.slice(0, 4)}-${v.slice(4)}`;
+  if (!window || blockSlotTime < window.from || blockSlotTime >= window.untilExclusive) {
+    const state = window && blockSlotTime < window.from ? "not yet active" : "expired";
+    throw new KybRefusal(
+      `This company credential is ${state}. It came from account ${String(holder.accountAddress)}, ` +
+        `whose identity is valid from ${ym(policy.createdAt)} to ${ym(policy.validTo)} (through the end of that month); ` +
+        `checked at ${blockSlotTime.toISOString().slice(0, 16)}Z. ` +
+        `If that is not the account you meant, choose the right one when the wallet asks.`,
+      "credential_inactive",
+    );
   }
 
   // ── The proof itself ──────────────────────────────────────────────────────
@@ -298,13 +302,7 @@ export async function verifyKybPresentation(presentationJson: string, challenge:
 
   // ── The account behind it, for display and to bind the merchant later ────
   const credentialId = String(cred.credentialSubject.id).split(":").pop() ?? "";
-  let accountAddress: string | null = null;
-  try {
-    const info = await client.getAccountInfo(sdk.CredentialRegistrationId.fromHexString(credentialId), block);
-    accountAddress = String(info.accountAddress);
-  } catch {
-    // Informational only; the proof already stands on its own.
-  }
+  const accountAddress: string | null = String(holder.accountAddress);
 
   let idpName: string | null = null;
   try {
@@ -327,6 +325,28 @@ export async function verifyKybPresentation(presentationJson: string, challenge:
     block: String(block),
     gleif,
     ref: pending.ref,
+  };
+}
+
+/**
+ * A credential's validity window, from its on-chain YYYYMM months, in UTC.
+ * `from` is the first instant of the createdAt month; `untilExclusive` is the
+ * first instant of the month AFTER validTo, since validTo is inclusive.
+ */
+export function credentialWindow(policy: { createdAt: string; validTo: string }) {
+  const parse = (v: string) => {
+    const m = /^(\d{4})(\d{2})$/.exec(v);
+    if (!m) return null;
+    const year = Number(m[1]);
+    const month = Number(m[2]) - 1;
+    return month >= 0 && month <= 11 ? { year, month } : null;
+  };
+  const a = parse(policy.createdAt);
+  const b = parse(policy.validTo);
+  if (!a || !b) return null;
+  return {
+    from: new Date(Date.UTC(a.year, a.month, 1)),
+    untilExclusive: new Date(Date.UTC(b.year, b.month + 1, 1)),
   };
 }
 
