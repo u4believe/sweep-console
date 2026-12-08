@@ -228,7 +228,36 @@ export async function verifyKybPresentation(presentationJson: string, challenge:
   }
   const ACTIVE = 0; // CIS4.CredentialStatus.Active
   if (publicData.some((p) => p.status !== ACTIVE)) {
-    throw new KybRefusal("This company credential is expired, revoked or not yet active.", "credential_inactive");
+    /**
+     * Say WHICH credential, and its dates.
+     *
+     * This said only "expired, revoked or not yet active", and the first time
+     * it fired the account the merchant checked was valid until 2036. The
+     * wallet lets you pick which account answers a proof request, so the
+     * rejected credential can belong to a different account than the one
+     * you are looking at — and without the account and its validity window
+     * in the message there is no way to tell which.
+     */
+    const status = ["active", "revoked", "expired", "not yet active"][publicData[0]!.status] ?? "inactive";
+    let detail = "";
+    try {
+      const credId = String(cred.credentialSubject.id).split(":").pop() ?? "";
+      const info = await client.getAccountInfo(sdk.CredentialRegistrationId.fromHexString(credId), block);
+      const c = Object.values(info.accountCredentials).find(
+        (x) => (x.value.type === "initial" ? x.value.contents.regId : x.value.contents.credId) === credId,
+      );
+      const pol = (c?.value.contents as { policy?: { createdAt: string; validTo: string } } | undefined)?.policy;
+      const ym = (v: string) => `${v.slice(0, 4)}-${v.slice(4)}`;
+      const { blockSlotTime } = await client.getBlockInfo(block);
+      detail =
+        ` It came from account ${String(info.accountAddress)}` +
+        (pol ? `, whose identity is valid from ${ym(pol.createdAt)} to ${ym(pol.validTo)}` : "") +
+        `; checked at ${blockSlotTime.toISOString().slice(0, 16)}Z.` +
+        ` If that is not the account you meant, choose the right one when the wallet asks.`;
+    } catch {
+      /* the plain message still stands */
+    }
+    throw new KybRefusal(`This company credential is ${status}.${detail}`, "credential_inactive");
   }
 
   // ── The proof itself ──────────────────────────────────────────────────────
