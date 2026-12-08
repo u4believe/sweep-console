@@ -19,6 +19,7 @@
     "@aws-sdk/client-kms": "^3.1151.0",
     "@circle-fin/adapter-viem-v2": "^1.0.0",
     "@circle-fin/app-kit": "^1.0.0",
+    "@concordium/web-sdk": "12.1.0",
     "@panva/hkdf": "^1.2.1",
     "@prisma/client": "^5.22.0",
     "cookie-parser": "^1.4.7",

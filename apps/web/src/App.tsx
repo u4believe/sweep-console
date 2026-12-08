@@ -24,6 +24,7 @@ import { SettingsPage } from "@/pages/portal/SettingsPage";
 import { CheckoutPage } from "@/pages/CheckoutPage";
 import { PaymentLinkPage } from "@/pages/PaymentLinkPage";
 import { DevGrantTestPage } from "@/pages/DevGrantTestPage";
+import { DevKybTestPage } from "@/pages/DevKybTestPage";
 import { LandingPage } from "@/pages/LandingPage";
 import { DocsRedirect } from "@/pages/DocsRedirect";
 import { OnboardingPage } from "@/pages/OnboardingPage";
@@ -69,6 +70,10 @@ export default function App() {
       {/* Dev-only: ERC-7715 grant + caveat-scope test harness */}
       {import.meta.env.DEV && (
         <Route path="/dev/grant-test" element={<DevGrantTestPage />} />
+      )}
+      {/* Dev-only: KYB through a Concordium company identity (testnet). */}
+      {import.meta.env.DEV && (
+        <Route path="/dev/kyb-test" element={<DevKybTestPage />} />
       )}
 
       {/* Portal — requires authentication */}

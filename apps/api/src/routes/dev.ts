@@ -13,6 +13,7 @@ import { Router } from "express";
 import { z } from "zod";
 import type { Address, Hex } from "viem";
 import { ok, err } from "../lib/response";
+import { createKybChallenge, verifyKybPresentation, KybRefusal } from "../lib/kyb/concordium";
 import { transitionTrials } from "../billing/engine";
 import { prisma } from "../lib/prisma";
 import { ids } from "../lib/ids";
@@ -26,6 +27,54 @@ import { runDelegatedRenewalsOnce } from "../billing/delegated-renewal";
 import { reconcileMandatesOnce } from "../billing/reconcile-mandates";
 
 export const devRouter = Router();
+
+// ─── KYB proof of concept (Concordium company identity) ──────────────────────
+//
+// Dev-only, testnet by default (CONCORDIUM_NETWORK). Reads the chain and never
+// writes to it or to the database: the point is to prove a company account can
+// answer a proof request before a real KYB page is built around it.
+
+const kybChallengeSchema = z.object({
+  mode: z.enum(["lei", "registry"]).default("lei"),
+  ref: z.string().max(100).default("dev"),
+});
+
+devRouter.post("/dev/kyb/challenge", async (req, res) => {
+  const parsed = kybChallengeSchema.safeParse(req.body ?? {});
+  if (!parsed.success) return err(res, "mode must be lei or registry", 400);
+  try {
+    return ok(res, { data: await createKybChallenge(parsed.data.ref, parsed.data.mode) });
+  } catch (e) {
+    console.error("[dev/kyb/challenge]", e);
+    return err(res, "Could not create a challenge", 500);
+  }
+});
+
+const kybVerifySchema = z.object({
+  challenge: z.string().regex(/^[0-9a-f]{64}$/),
+  // The wallet's VerifiablePresentation, as the JSON string it serialises to.
+  presentation: z.string().min(2).max(200_000),
+});
+
+devRouter.post("/dev/kyb/verify", async (req, res) => {
+  const parsed = kybVerifySchema.safeParse(req.body ?? {});
+  if (!parsed.success) return err(res, "challenge and presentation are required", 400);
+  try {
+    const result = await verifyKybPresentation(parsed.data.presentation, parsed.data.challenge);
+    console.log(
+      `[dev/kyb] VERIFIED ${result.attributes.legalName} (${result.attributes.lei ?? result.attributes.businessNumber}) ` +
+        `via IdP ${result.identityProvider.index} on ${result.network}`,
+    );
+    return ok(res, { data: result });
+  } catch (e) {
+    if (e instanceof KybRefusal) {
+      console.warn(`[dev/kyb] refused (${e.code}): ${e.message}`);
+      return err(res, e.message, 422, e.code);
+    }
+    console.error("[dev/kyb/verify]", e);
+    return err(res, "Verification failed unexpectedly", 500);
+  }
+});
 
 // Fixed dev merchant the integration harness seeds against (re-used across runs).
 const DEV_EMAIL = "dev-tier2@example.com";
