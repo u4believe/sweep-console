@@ -83,6 +83,9 @@ export default function App() {
         {/* Plan preview — outside PortalLayout so it renders the subscriber's
             full-screen view rather than the merchant's chrome. */}
         <Route path="/plans/:planId/preview" element={<PlanPreviewPage />} />
+        {/* KYB test on the deployed site: signed-in merchants only, unlisted,
+            records nothing. Replaced by the real KYB page once proven. */}
+        <Route path="/kyb-test" element={<DevKybTestPage via="portal" />} />
         <Route element={<PortalLayout />}>
           <Route path="/dashboard" element={<DashboardPage />} />
           <Route path="/plans" element={<PlansPage />} />

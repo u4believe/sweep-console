@@ -78,7 +78,14 @@ const LABEL: Record<string, string> = {
   registrationAuth: "Registering authority",
 };
 
-export function DevKybTestPage() {
+/**
+ * `portal` is the deployed test: the signed-in merchant routes, sending the
+ * session cookie. `dev` is the local harness behind ENABLE_DEV_ROUTES.
+ */
+export function DevKybTestPage({ via = "dev" }: { via?: "dev" | "portal" }) {
+  const base = via === "portal" ? `${API_URL}/portal/kyb` : `${API_URL}/dev/kyb`;
+  const withSession: RequestInit = via === "portal" ? { credentials: "include" } : {};
+  const [net, setNet] = useState<{ network: string; idps: number[] } | null>(null);
   const [mode, setMode] = useState<"lei" | "registry">("lei");
   const [account, setAccount] = useState<string | null>(null);
   const [stage, setStage] = useState<"idle" | "connecting" | "challenge" | "wallet" | "verifying">("idle");
@@ -111,13 +118,18 @@ export function DevKybTestPage() {
       const w = await detectWallet();
 
       setStage("challenge");
-      const c = await fetch(`${API_URL}/dev/kyb/challenge`, {
+      const c = await fetch(`${base}/challenge`, {
+        ...withSession,
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ mode, ref: "dev-kyb-test" }),
       });
-      const cj = (await c.json()) as { data?: { challenge: string; statements: unknown }; error?: { message?: string } };
+      const cj = (await c.json()) as {
+        data?: { challenge: string; statements: unknown; network: string; acceptedIdentityProviders: number[] };
+        error?: { message?: string };
+      };
       if (!c.ok || !cj.data) throw new Error(cj.error?.message ?? `Challenge failed (${c.status})`);
+      setNet({ network: cj.data.network, idps: cj.data.acceptedIdentityProviders });
       setStatementShown(JSON.stringify(cj.data.statements, null, 2));
 
       setStage("wallet");
@@ -126,7 +138,8 @@ export function DevKybTestPage() {
       setRaw(presentation);
 
       setStage("verifying");
-      const v = await fetch(`${API_URL}/dev/kyb/verify`, {
+      const v = await fetch(`${base}/verify`, {
+        ...withSession,
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ challenge: cj.data.challenge, presentation }),
@@ -159,17 +172,26 @@ export function DevKybTestPage() {
       <div>
         <h1 className="text-xl font-bold">KYB test — Concordium company identity</h1>
         <p className="mt-1 text-gray-600">
-          Dev only. Proves a company account in the Concordium wallet can reveal its verified company details, and that
-          our server verifies the proof on-chain. Testnet; accepted identity providers are 2 (Test IDP Business) and 4
-          (Global FinReg Testnet).
+          A test. Proves a company account in the Concordium wallet can reveal its verified company details, and that
+          our server verifies the proof on-chain. Nothing is saved and no badge is turned on.
         </p>
+        {/* Reported by the server, not assumed: the deployed services choose
+            their network with CONCORDIUM_NETWORK. */}
+        {net && (
+          <p className="mt-1 font-medium">
+            Network: {net.network} · accepted identity providers: {net.idps.join(", ")}
+          </p>
+        )}
       </div>
 
       <ol className="list-decimal space-y-1 pl-5 text-gray-700">
-        <li>Install Concordium Wallet for Web and switch it to <b>Testnet</b>.</li>
         <li>
-          Identities → <b>+</b> → choose <b>Test IDP (Business)</b>, complete it, then create an account from that
-          identity.
+          Install Concordium Wallet for Web and switch it to the same network as this server (Testnet unless it says
+          otherwise above after your first try).
+        </li>
+        <li>
+          Identities → <b>+</b> → choose a business provider (<b>Test IDP (Business)</b> on Testnet,{" "}
+          <b>Global FinReg</b> on Mainnet), complete it, then create an account from that identity.
         </li>
         <li>Connect, choose what to prove, and click Verify.</li>
       </ol>

@@ -22,6 +22,7 @@ import {
   PAYOUT_SYMBOLS,
 } from "../lib/chain/near-intents";
 import { recordPayoutProgress, payoutView } from "../lib/portal/cross-chain-payouts";
+import { createKybChallenge, verifyKybPresentation, KybRefusal } from "../lib/kyb/concordium";
 import { portalScope } from "../middleware/portalAuth";
 import { prisma, withRetry } from "../lib/prisma";
 import { ids } from "../lib/ids";
@@ -4359,5 +4360,54 @@ portalRouter.get("/payouts", async (req, res) => {
     return okData(res, rows.map(payoutView));
   } catch (e) {
     return serverError(res, "portal/payouts", e, "We couldn't load your cross-chain payouts.");
+  }
+});
+
+// ─── KYB test (Concordium company identity) ───────────────────────────────────
+//
+// The dev KYB proof of concept, reachable on a deployed site for a SIGNED-IN
+// merchant, because the Concordium wallet could not be exercised locally.
+// Still a test: it reads the chain and records nothing, so no merchant is
+// marked verified and no badge appears anywhere. Network follows
+// CONCORDIUM_NETWORK (testnet unless set to mainnet) and is shown on the page.
+
+const kybStartSchema = z.object({ mode: z.enum(["lei", "registry"]).default("lei") });
+
+portalRouter.post("/kyb/challenge", async (req, res) => {
+  const parsed = kybStartSchema.safeParse(req.body ?? {});
+  if (!parsed.success) return err(res, "mode must be lei or registry", 400);
+  try {
+    const dbId = (req as PortalRequest).merchantDbId;
+    return ok(res, { data: await createKybChallenge(dbId, parsed.data.mode) });
+  } catch (e) {
+    return serverError(res, "portal/kyb/challenge", e, "We couldn't start verification.");
+  }
+});
+
+const kybVerifyBody = z.object({
+  challenge: z.string().regex(/^[0-9a-f]{64}$/),
+  presentation: z.string().min(2).max(200_000),
+});
+
+portalRouter.post("/kyb/verify", async (req, res) => {
+  const parsed = kybVerifyBody.safeParse(req.body ?? {});
+  if (!parsed.success) return err(res, "challenge and presentation are required", 400);
+  const dbId = (req as PortalRequest).merchantDbId;
+  try {
+    const result = await verifyKybPresentation(parsed.data.presentation, parsed.data.challenge);
+    // A challenge is bound to the merchant that asked for it; another
+    // merchant's session cannot spend it.
+    if (result.ref !== dbId) return err(res, "This verification belongs to a different account.", 403, "wrong_merchant");
+    console.log(
+      `[portal/kyb] ${dbId} proved ${result.attributes.legalName} ` +
+        `(${result.attributes.lei ?? result.attributes.businessNumber}) via IdP ${result.identityProvider.index} on ${result.network}`,
+    );
+    return ok(res, { data: result });
+  } catch (e) {
+    if (e instanceof KybRefusal) {
+      console.warn(`[portal/kyb] ${dbId} refused (${e.code}): ${e.message}`);
+      return err(res, e.message, 422, e.code);
+    }
+    return serverError(res, "portal/kyb/verify", e, "Verification failed unexpectedly.");
   }
 });
