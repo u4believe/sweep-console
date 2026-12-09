@@ -401,7 +401,7 @@ export type GleifCheck = {
  * is exactly what a badge should not keep claiming. The real page decides
  * what to do with it.
  */
-async function checkGleif(lei: string, provenName: string): Promise<GleifCheck> {
+export async function checkGleif(lei: string, provenName: string): Promise<GleifCheck> {
   const norm = (s: string) => s.toUpperCase().replace(/[^A-Z0-9]/g, "");
   try {
     const r = await fetch(`https://api.gleif.org/api/v1/lei-records/${encodeURIComponent(lei)}`, {
@@ -428,4 +428,58 @@ async function checkGleif(lei: string, provenName: string): Promise<GleifCheck> 
       country: null, nextRenewal: null, nameMatches: null, error: String(e),
     };
   }
+}
+
+export type CredentialRecheck =
+  | { state: "active"; validUntil: Date; account: string }
+  | { state: "removed" }
+  | { state: "error"; message: string };
+
+/**
+ * Is a verified company credential still on the chain, and until when?
+ *
+ * Read at the last finalized block. "removed" ONLY when the node answers
+ * NOT_FOUND for the credential — it was taken off its account, or never
+ * existed there. Anything else (timeout, node unavailable, a parse failure)
+ * is "error": a flaky connection must never cost a merchant its badge.
+ *
+ * Account credentials have no on-chain revocation flag of their own;
+ * removal from the account is what revoking one looks like.
+ */
+export async function recheckCredential(credentialId: string): Promise<CredentialRecheck> {
+  try {
+    const { sdk, node } = await loadSdk();
+    const { host, port } = GRPC[kybNetwork()];
+    const client = new node.ConcordiumGRPCNodeClient(host, port, node.credentials.createSsl(), { timeout: 15_000 });
+    let info: Awaited<ReturnType<typeof client.getAccountInfo>>;
+    try {
+      info = await client.getAccountInfo(sdk.CredentialRegistrationId.fromHexString(credentialId));
+    } catch (e) {
+      if ((e as { code?: string })?.code === "NOT_FOUND") return { state: "removed" };
+      throw e;
+    }
+    const cred = Object.values(info.accountCredentials).find(
+      (x) => (x.value.type === "initial" ? x.value.contents.regId : x.value.contents.credId) === credentialId,
+    );
+    if (!cred) return { state: "removed" };
+    const policy = (cred.value.contents as { policy?: { createdAt: string; validTo: string } }).policy;
+    const window = policy ? credentialWindow(policy) : null;
+    if (!window) return { state: "error", message: "credential validity unreadable" };
+    return { state: "active", validUntil: window.untilExclusive, account: String(info.accountAddress) };
+  } catch (e) {
+    return { state: "error", message: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+/**
+ * GLEIF states that mean the verified company no longer stands as verified.
+ * LAPSED is NOT among them: it means the LEI's yearly fee was not paid, which
+ * many live companies let happen — the company itself is unchanged.
+ */
+export function gleifRevocationReason(g: GleifCheck): string | null {
+  if (!g.found || g.error) return null; // unknown is not revoked
+  const reg = (g.registrationStatus ?? "").toUpperCase();
+  if (["ANNULLED", "RETIRED", "DUPLICATE", "MERGED"].includes(reg)) return `LEI registration ${reg.toLowerCase()}`;
+  if ((g.entityStatus ?? "").toUpperCase() === "INACTIVE") return "company inactive in the LEI registry";
+  return null;
 }

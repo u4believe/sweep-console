@@ -55,11 +55,11 @@ export function SettingsPage() {
   const [profile, setProfile] = useState<MerchantProfile | null>(null);
   // Business verification decides live access on the live deployment, and
   // whether checkouts carry the Verified by Concordium badge.
-  const [kybStatus, setKybStatus] = useState<"verified" | "expired" | "unverified" | null>(null);
+  const [kybStatus, setKybStatus] = useState<"verified" | "expired" | "revoked" | "unverified" | null>(null);
   useEffect(() => {
     fetch(`${API_URL}/portal/kyb`, { credentials: "include" })
       .then((r) => r.json())
-      .then((j: { data?: { status?: "verified" | "expired" | "unverified" } }) => setKybStatus(j.data?.status ?? "unverified"))
+      .then((j: { data?: { status?: "verified" | "expired" | "revoked" | "unverified" } }) => setKybStatus(j.data?.status ?? "unverified"))
       .catch(() => setKybStatus("unverified"));
   }, []);
   const [webhooks, setWebhooks] = useState<WebhookSummary[] | null>(null);
@@ -255,7 +255,7 @@ function AccountTab({
   receipts, onReceipts, savingReceipts, receiptsError,
   kybStatus,
 }: {
-  kybStatus: "verified" | "expired" | "unverified" | null;
+  kybStatus: "verified" | "expired" | "revoked" | "unverified" | null;
   profile: MerchantProfile;
   webhooks: WebhookSummary[] | null;
   name: string;
@@ -395,7 +395,7 @@ function AccountTab({
               },
               {
                 label: "Business verification (Concordium)",
-                state: kybStatus === null ? "…" : kybStatus === "verified" ? "Done" : kybStatus === "expired" ? "Expired" : "Needed",
+                state: kybStatus === null ? "…" : kybStatus === "verified" ? "Done" : kybStatus === "expired" ? "Expired" : kybStatus === "revoked" ? "Revoked" : "Needed",
                 done: kybStatus === "verified",
               },
             ].map((c) => (
@@ -443,11 +443,13 @@ function AccountTab({
               <p className="m-0" style={{ fontSize: 12.5, color: "var(--color-neutral-800)", marginTop: 20, lineHeight: 1.6 }}>
                 {kybStatus === "expired"
                   ? "Your company identity has expired, so your checkouts no longer show the verified mark. Your account stays live."
-                  : "This account is activated for live mode."}
+                  : kybStatus === "revoked"
+                    ? "Your business verification no longer holds, so your checkouts no longer show the verified mark. Your account stays live."
+                    : "This account is activated for live mode."}
               </p>
               {kybStatus !== null && (
                 <Link to="/live-access" className="btn" style={{ marginTop: 12, padding: "9px 16px", display: "inline-block" }}>
-                  {kybStatus === "expired" ? "Re-verify your business" : "Verify your business"}
+                  {kybStatus === "expired" || kybStatus === "revoked" ? "Re-verify your business" : "Verify your business"}
                 </Link>
               )}
             </>

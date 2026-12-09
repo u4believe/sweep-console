@@ -8,8 +8,8 @@ const API_URL = import.meta.env.VITE_API_URL ?? "http://localhost:4000";
 
 type KybState = {
   network: "mainnet" | "testnet";
-  status: "verified" | "expired" | "unverified";
-  record: { valid_until: string } | null;
+  status: "verified" | "expired" | "revoked" | "unverified";
+  record: { valid_until: string; revoked_reason?: string | null } | null;
   live: boolean;
   verification_required_for_live: boolean;
 };
@@ -165,6 +165,14 @@ export function LiveAccessPage() {
             : "Live access is automatic on the sandbox. Verifying here only tries the Verified by Concordium badge on your sandbox checkouts. "}
           You prove your company's identity from your Concordium wallet; no documents pass through Sweep.
         </p>
+
+        {state.status === "revoked" && state.record && (
+          <p className="m-0 mt-3" style={{ fontSize: 13, color: "var(--color-accent-700)" }}>
+            Your business verification no longer holds
+            {state.record.revoked_reason ? ` (${state.record.revoked_reason})` : ""}, so the verified mark is hidden from
+            your checkouts. Verify again with a current company identity from {provider}.
+          </p>
+        )}
 
         {state.status === "expired" && state.record && (
           <p className="m-0 mt-3" style={{ fontSize: 13, color: "var(--color-accent-700)" }}>

@@ -1207,6 +1207,15 @@ model MerchantKyb {
   /// shown only before this, so an expired identity drops off by itself.
   validUntil  DateTime
 
+  /// Set by the daily re-check when the verification no longer holds: the
+  /// credential was removed from its Concordium account, or the LEI shows
+  /// the company retired, annulled, merged or dissolved. Hides the badge
+  /// like expiry does; cleared by a fresh verification.
+  revokedAt     DateTime?
+  revokedReason String?
+  /// When the daily re-check last read this record from the chain.
+  lastCheckedAt DateTime?
+
   /// The LEI as GLEIF held it at verification, when one was proven.
   gleifStatus      String?
   gleifEntityState String?

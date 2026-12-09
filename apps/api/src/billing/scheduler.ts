@@ -6,6 +6,7 @@ import { runMandateExpiryOnce } from "./mandate-expiry";
 import { revokeOrphanGrantsOnce } from "../lib/subscriptions/orphan-grants";
 import { checkRelayerDelegationsOnce } from "./delegation-watch";
 import { pollCrossChainPayoutsOnce } from "./payout-watch";
+import { recheckKybOnce } from "./kyb-recheck";
 
 // Registers every billing cron job. Pure side-effect-on-call (no auto-start on
 // import) so it can be driven from TWO places without double-registering:
@@ -123,6 +124,15 @@ export function startBillingEngine(): void {
     await pollCrossChainPayoutsOnce().catch((e) =>
       console.error("[cron] crossChainPayouts error:", e)
     );
+  });
+
+  /**
+   * Verified businesses, once a day (03:17 UTC, off the hour): is the company
+   * credential still on its Concordium account, and is the LEI still sound?
+   * A revocation hides the checkout mark. See kyb-recheck.ts.
+   */
+  cron.schedule("17 3 * * *", async () => {
+    await recheckKybOnce().catch((e) => console.error("[cron] kybRecheck error:", e));
   });
 
   console.log(`[billing] Cron jobs registered (billing pass: "${renewalSchedule}"). Engine running.`);
