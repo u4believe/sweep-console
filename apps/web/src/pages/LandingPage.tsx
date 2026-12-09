@@ -482,28 +482,49 @@ function Marquee() {
   );
 
   return (
-    <div
-      aria-hidden
-      style={{
-        position: "relative",
-        background: "rgba(8,14,58,0.55)",
-        borderTop: "1px solid rgba(255,255,255,0.08)",
-        borderBottom: "1px solid rgba(255,255,255,0.06)",
-        overflow: "hidden",
-        WebkitMaskImage: "linear-gradient(90deg,transparent,#000 8%,#000 92%,transparent)",
-        maskImage: "linear-gradient(90deg,transparent,#000 8%,#000 92%,transparent)",
-      }}
-    >
-      <div
+    <div aria-hidden>
+      {/*
+        Says what the row is: technology Sweep is built on and connects to.
+        Without it a logo strip reads as sponsors or partners, and none of
+        these is either. "Integrates with" rather than "Powered by", which is
+        the phrase partnerships use. Outside the strip's faded edges, so it
+        is never dimmed, and in the page's small-caps label style.
+      */}
+      <p
         style={{
-          display: "flex",
-          width: "max-content",
-          padding: "20px 0",
-          animation: reduced ? undefined : "swp-marquee 32s linear infinite",
+          margin: "0 0 14px",
+          textAlign: "center",
+          fontSize: 12,
+          fontWeight: 700,
+          letterSpacing: "0.18em",
+          textTransform: "uppercase",
+          color: "rgba(255,255,255,0.6)",
         }}
       >
-        {half("a")}
-        {half("b")}
+        Integrates with
+      </p>
+      <div
+        style={{
+          position: "relative",
+          background: "rgba(8,14,58,0.55)",
+          borderTop: "1px solid rgba(255,255,255,0.08)",
+          borderBottom: "1px solid rgba(255,255,255,0.06)",
+          overflow: "hidden",
+          WebkitMaskImage: "linear-gradient(90deg,transparent,#000 8%,#000 92%,transparent)",
+          maskImage: "linear-gradient(90deg,transparent,#000 8%,#000 92%,transparent)",
+        }}
+      >
+        <div
+          style={{
+            display: "flex",
+            width: "max-content",
+            padding: "20px 0",
+            animation: reduced ? undefined : "swp-marquee 32s linear infinite",
+          }}
+        >
+          {half("a")}
+          {half("b")}
+        </div>
       </div>
     </div>
   );
