@@ -1,3 +1,4 @@
+import { publicKybBadge } from "../lib/kyb/store";
 import { Router } from "express";
 import { platformFeeBps } from "../lib/platform-fee";
 import { z } from "zod";
@@ -619,7 +620,12 @@ publicRouter.get("/checkout/:session_id", async (req, res) => {
         trialDays: t.trialDays,
         features: t.features ?? null,
       })),
-      merchant: { name: session.merchant.name },
+      merchant: {
+        name: session.merchant.name,
+        // The verified legal name when the merchant has completed business
+        // verification on this deployment's network; null otherwise.
+        verified: await publicKybBadge(session.merchantId),
+      },
       isTestMode: session.isTestMode,
       cancelUrl: session.cancelUrl,
       // The terms the page prices and renders. It used to carry the arguments for

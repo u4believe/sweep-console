@@ -13,6 +13,7 @@
 // and the period before signing, and nothing downstream re-confirms it. Every
 // field the page needs to say that plainly is returned below.
 
+import { publicKybBadge } from "../lib/kyb/store";
 import { settlementPayeeAddress } from "../lib/chain/settlement-target";
 import { Router } from "express";
 import { z } from "zod";
@@ -298,6 +299,9 @@ authorizeRouter.get("/authorize/:mandate_id", async (req, res) => {
     // the page shows. The merchant NAME matters most: it is the only party the
     // subscriber recognises, and Sweep is merely executing on its instruction.
     merchant_name: m.merchant.name,
+    // The verified legal name when the merchant has completed business
+    // verification on this deployment's network; null otherwise.
+    merchant_verified: await publicKybBadge(m.merchantId),
     email: m.email,
     // Prefilled from the developer's value when they sent one, and always the
     // payer's to change: an address a merchant holds is eventually a stale

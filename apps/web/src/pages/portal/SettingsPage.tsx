@@ -1,3 +1,4 @@
+import { BusinessVerification } from "@/components/portal/BusinessVerification";
 import { useEffect, useState } from "react";
 import { ChainMark } from "@/components/ui/marks";
 import { useSearchParams } from "react-router-dom";
@@ -42,6 +43,7 @@ interface WebhookSummary {
 const TABS = [
   { id: "account", label: "Account" },
   { id: "wallet", label: "Payout wallet" },
+  { id: "verification", label: "Business verification" },
   { id: "branding", label: "Branding" },
   { id: "team", label: "Team" },
 ] as const;
@@ -254,6 +256,8 @@ export function SettingsPage() {
       )}
 
       {tab === "wallet" && <WalletTab profile={profile} />}
+
+      {tab === "verification" && <BusinessVerification />}
 
       {tab === "branding" && (
         <ComingSoon

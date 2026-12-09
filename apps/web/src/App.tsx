@@ -24,7 +24,6 @@ import { SettingsPage } from "@/pages/portal/SettingsPage";
 import { CheckoutPage } from "@/pages/CheckoutPage";
 import { PaymentLinkPage } from "@/pages/PaymentLinkPage";
 import { DevGrantTestPage } from "@/pages/DevGrantTestPage";
-import { DevKybTestPage } from "@/pages/DevKybTestPage";
 import { LandingPage } from "@/pages/LandingPage";
 import { DocsRedirect } from "@/pages/DocsRedirect";
 import { OnboardingPage } from "@/pages/OnboardingPage";
@@ -71,10 +70,6 @@ export default function App() {
       {import.meta.env.DEV && (
         <Route path="/dev/grant-test" element={<DevGrantTestPage />} />
       )}
-      {/* Dev-only: KYB through a Concordium company identity (testnet). */}
-      {import.meta.env.DEV && (
-        <Route path="/dev/kyb-test" element={<DevKybTestPage />} />
-      )}
 
       {/* Portal — requires authentication */}
       <Route element={<ProtectedRoute />}>
@@ -83,9 +78,6 @@ export default function App() {
         {/* Plan preview — outside PortalLayout so it renders the subscriber's
             full-screen view rather than the merchant's chrome. */}
         <Route path="/plans/:planId/preview" element={<PlanPreviewPage />} />
-        {/* KYB test on the deployed site: signed-in merchants only, unlisted,
-            records nothing. Replaced by the real KYB page once proven. */}
-        <Route path="/kyb-test" element={<DevKybTestPage via="portal" />} />
         <Route element={<PortalLayout />}>
           <Route path="/dashboard" element={<DashboardPage />} />
           <Route path="/plans" element={<PlansPage />} />

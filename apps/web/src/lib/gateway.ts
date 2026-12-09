@@ -593,6 +593,8 @@ export interface AuthorizationView {
   /** "pending" | "active" | "revoked" | "expired" */
   status: string;
   merchant_name: string;
+  /** The merchant's verified legal identity, when it has completed business verification. */
+  merchant_verified?: import("@/components/checkout/VerifiedBusinessBadge").VerifiedBusiness | null;
   email: string | null;
   /** Whether an address has been proved by OTP on this page. */
   email_verified: boolean;

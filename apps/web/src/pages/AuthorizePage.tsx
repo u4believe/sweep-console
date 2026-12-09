@@ -1,3 +1,4 @@
+import { VerifiedBusinessBadge } from "@/components/checkout/VerifiedBusinessBadge";
 import { clearWalletStorage } from "@/lib/walletReset";
 import { reportGrantDiagnostic } from "@/lib/gateway";
 import { TestModeBanner } from "@/components/checkout/TestModeBanner";
@@ -623,6 +624,13 @@ export function AuthorizePage() {
           Recurring payment authorization
         </p>
         <h1 className="mt-2 text-xl font-bold tracking-tight text-gray-900">{view.merchant_name}</h1>
+        {/* Under the name it vouches for: the payer reads who they are
+            authorizing, then that it is a verified business. */}
+        {view.merchant_verified && (
+          <div className="mt-2">
+            <VerifiedBusinessBadge verified={view.merchant_verified} />
+          </div>
+        )}
 
         <div className="mt-3 border-t border-[color:var(--color-neutral-900)]" />
 

@@ -92,6 +92,8 @@ model Merchant {
   /// boxes appear exactly once.
   nearPayoutTermsAt    DateTime?
   crossChainPayouts    CrossChainPayout[]
+  kybVerifications     MerchantKyb[]
+  kybChallenges        KybChallenge[]
   pendingWalletAddress String? // address awaiting signature verification
   pendingWalletIsTestMode Boolean? // which mode the pending verification is for
   walletNonce          String? // nonce the merchant must sign with the pending wallet
@@ -1163,4 +1165,74 @@ model CrossChainPayout {
 
   @@index([merchantId, isTestMode, createdAt])
   @@index([status, createdAt])
+}
+
+/// A merchant's business verification (KYB) through a Concordium company
+/// identity, one row per Concordium network.
+///
+/// PER NETWORK, NOT PER MODE. The sandbox runs Concordium testnet, where a test
+/// provider issues company identities to anyone; Live runs mainnet, where only
+/// Global FinReg — which does real KYB — is accepted. Keying by network means a
+/// testnet verification can never surface on a Live checkout, whatever mode the
+/// merchant happens to be in.
+///
+/// What is stored is exactly what the company PROVED: values the identity
+/// provider committed to and the merchant revealed in a zero-knowledge
+/// presentation that this server verified on-chain. Nothing here is typed in.
+model MerchantKyb {
+  id         String   @id @default(cuid())
+  merchantId String
+  merchant   Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  /// "mainnet" | "testnet"
+  network    String
+
+  legalName        String
+  lei              String?
+  legalCountry     String
+  businessNumber   String?
+  registrationAuth String?
+
+  /// The Concordium identity provider that issued the company identity.
+  identityProvider     Int
+  identityProviderName String?
+  /// The account that proved it, and the credential within it.
+  concordiumAccount    String
+  credentialId         String
+  /// The finalized block the proof was checked against.
+  verifiedBlock        String
+
+  verifiedAt  DateTime @default(now())
+  /// When the company identity stops being valid: the first instant of the
+  /// month after its on-chain `validTo`, which is inclusive. The badge is
+  /// shown only before this, so an expired identity drops off by itself.
+  validUntil  DateTime
+
+  /// The LEI as GLEIF held it at verification, when one was proven.
+  gleifStatus      String?
+  gleifEntityState String?
+  gleifLegalName   String?
+  gleifNameMatches Boolean?
+
+  updatedAt DateTime @updatedAt
+
+  @@unique([merchantId, network])
+}
+
+/// A one-time KYB proof request. Single use, short-lived, and bound to the
+/// merchant that asked for it, so a proof cannot be replayed or spent by
+/// another session. Kept in the database rather than in memory so a restart or
+/// a second API instance does not lose a request mid-flight.
+model KybChallenge {
+  id         String    @id @default(cuid())
+  challenge  String    @unique
+  merchantId String
+  merchant   Merchant  @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  network    String
+  /// "lei" | "registry": which attributes the request asked to reveal.
+  mode       String
+  expiresAt  DateTime
+  usedAt     DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@index([merchantId, createdAt])
 }

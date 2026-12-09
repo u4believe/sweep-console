@@ -1,3 +1,4 @@
+import { VerifiedBusinessBadge, type VerifiedBusiness } from "./VerifiedBusinessBadge";
 import { formatUnits } from "viem";
 import { HAIRLINE } from "./CheckoutFrame";
 import { settlementNote } from "@/lib/useSweepConfig";
@@ -71,8 +72,11 @@ export function PlanShowcase({
   tierOptions,
   recommendedTierId,
   onChoose,
+  verified,
 }: {
   merchantName: string;
+  /** The merchant's verified legal identity; omitted or null shows no badge. */
+  verified?: VerifiedBusiness | null;
   description?: string | null;
   tierOptions: ShowcaseTier[];
   /** A tier id, or the literal "default" for the plan's own terms. Null = no badge. */
@@ -92,6 +96,11 @@ export function PlanShowcase({
       >
         {merchantName}
       </p>
+      {verified && (
+        <div style={{ marginBottom: 12 }}>
+          <VerifiedBusinessBadge verified={verified} />
+        </div>
+      )}
       <h1
         className="m-0"
         style={{ fontSize: "clamp(34px, 5vw, 52px)", letterSpacing: "-0.04em", lineHeight: 1.02, marginBottom: 10 }}

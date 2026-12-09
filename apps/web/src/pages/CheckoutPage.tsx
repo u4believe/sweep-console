@@ -1,3 +1,4 @@
+import type { VerifiedBusiness } from "@/components/checkout/VerifiedBusinessBadge";
 import { TestModeBanner } from "@/components/checkout/TestModeBanner";
 import { useEffect, useState } from "react";
 import { useParams } from "react-router-dom";
@@ -28,7 +29,7 @@ interface SessionData {
     trialDays: number;
     features: string[] | null;
   }[];
-  merchant: { name: string };
+  merchant: { name: string; verified?: VerifiedBusiness | null };
   isTestMode: boolean;
   cancelUrl: string;
   onchain: OnChainParams;

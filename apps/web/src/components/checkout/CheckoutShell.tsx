@@ -1,3 +1,5 @@
+import { VerifiedBusinessBadge } from "./VerifiedBusinessBadge";
+import type { VerifiedBusiness } from "@/components/checkout/VerifiedBusinessBadge";
 import { clearWalletStorage } from "@/lib/walletReset";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useConnectModal } from "@rainbow-me/rainbowkit";
@@ -103,7 +105,7 @@ interface Props {
   sessionToken: string;
   plan: Plan;
   tiers: Tier[];
-  merchant: { name: string };
+  merchant: { name: string; verified?: VerifiedBusiness | null };
   isTestMode: boolean;
   cancelUrl: string;
   onchain: OnChainParams;
@@ -883,6 +885,7 @@ export function CheckoutShell({ sessionId, sessionToken, plan, tiers, merchant, 
       <CheckoutFrame merchant={merchant} isTestMode={isTestMode} cancelUrl={cancelUrl} rail="pick">
         <PlanShowcase
           merchantName={merchant.name}
+          verified={merchant.verified}
           description={plan.description}
           tierOptions={tierOptions}
           recommendedTierId={plan.recommendedTierId}
@@ -930,6 +933,13 @@ export function CheckoutShell({ sessionId, sessionToken, plan, tiers, merchant, 
           Worth about 70px at the top of the step, which is the reason it went:
           the amount and the first action should be visible without scrolling.
         */}
+        {/* Above the card, centred on its width: the first thing read on the
+            step where the payer commits money. */}
+        {merchant.verified && (
+          <div className="mx-auto mb-3 flex w-full justify-center" style={{ maxWidth: 540 }}>
+            <VerifiedBusinessBadge verified={merchant.verified} />
+          </div>
+        )}
         <div
           className="mx-auto w-full"
           style={{

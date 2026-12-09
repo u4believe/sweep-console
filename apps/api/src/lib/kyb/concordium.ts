@@ -27,6 +27,8 @@
  * Nothing in this module moves funds or writes to the chain.
  */
 import { randomBytes } from "crypto";
+import { prisma } from "../prisma";
+import { isMainnet } from "../gateway/chains";
 
 /** The SDK is ES-module-only; this API is CommonJS. */
 type Sdk = typeof import("@concordium/web-sdk");
@@ -75,8 +77,19 @@ const GRPC: Record<NetworkName, { host: string; port: number }> = {
   testnet: { host: "grpc.testnet.concordium.com", port: 20000 },
 };
 
+/**
+ * Mainnet on a mainnet deployment unless explicitly overridden.
+ *
+ * This defaulted to testnet everywhere, which was fine for a test and wrong
+ * for a badge: Live, with the variable unset, would have accepted testnet
+ * identities — which a test provider issues to anyone — as verified
+ * businesses on real checkouts. Following ARC_NETWORK makes the safe answer
+ * the default; CONCORDIUM_NETWORK still overrides it either way.
+ */
 export function kybNetwork(): NetworkName {
-  return process.env.CONCORDIUM_NETWORK === "mainnet" ? "mainnet" : "testnet";
+  const o = process.env.CONCORDIUM_NETWORK;
+  if (o === "mainnet" || o === "testnet") return o;
+  return isMainnet() ? "mainnet" : "testnet";
 }
 
 export function businessIdps(): number[] {
@@ -103,18 +116,10 @@ const ATTRIBUTES: Record<ProofMode, string[]> = {
 };
 
 /**
- * One-time challenges.
- *
- * In memory, which is right for a proof of concept on one process and wrong
- * for anything else: a restart forgets them, and two API instances would not
- * share them. The real KYB page keeps them in the database.
+ * One-time challenges, in the database: a restart or a second API instance
+ * must not lose a request the merchant is halfway through approving.
  */
 const CHALLENGE_TTL_MS = 10 * 60_000;
-const challenges = new Map<string, { mode: ProofMode; createdAt: number; ref: string }>();
-function sweep() {
-  const now = Date.now();
-  for (const [k, v] of challenges) if (now - v.createdAt > CHALLENGE_TTL_MS) challenges.delete(k);
-}
 
 /**
  * A challenge and the exact statement the wallet is asked to prove.
@@ -123,8 +128,7 @@ function sweep() {
  * merchant could ask its wallet for a weaker proof and present the result as
  * KYB; the verifier would then have to re-derive what should have been asked.
  */
-export async function createKybChallenge(ref: string, mode: ProofMode = "lei") {
-  sweep();
+export async function createKybChallenge(merchantId: string, mode: ProofMode = "lei") {
   const { sdk } = await loadSdk();
   // 32 bytes, hex: the size the wallet expects a challenge to be.
   const challenge = randomBytes(32).toString("hex");
@@ -133,7 +137,15 @@ export async function createKybChallenge(ref: string, mode: ProofMode = "lei") {
       for (const attr of ATTRIBUTES[mode]) b.revealAttribute(attr as never);
     })
     .getStatements();
-  challenges.set(challenge, { mode, createdAt: Date.now(), ref });
+  await prisma.kybChallenge.create({
+    data: {
+      challenge,
+      merchantId,
+      network: kybNetwork(),
+      mode,
+      expiresAt: new Date(Date.now() + CHALLENGE_TTL_MS),
+    },
+  });
   return {
     challenge,
     statements,
@@ -157,7 +169,10 @@ export type KybVerification = {
   block: string;
   /** Independent check of the LEI against the global registry, when one was proven. */
   gleif: GleifCheck | null;
-  ref: string;
+  /** When the company identity stops being valid (validTo is inclusive). */
+  validUntil: Date;
+  /** The merchant the request was issued to. */
+  merchantId: string;
 };
 
 export class KybRefusal extends Error {
@@ -174,15 +189,27 @@ export class KybRefusal extends Error {
  * fine" is worth less than none, because the badge it drives is a claim to
  * payers about who they are paying.
  */
-export async function verifyKybPresentation(presentationJson: string, challenge: string): Promise<KybVerification> {
-  sweep();
-  const pending = challenges.get(challenge);
-  if (!pending) {
+export async function verifyKybPresentation(
+  presentationJson: string,
+  challenge: string,
+  merchantId: string,
+): Promise<KybVerification> {
+  /**
+   * Consume the request atomically, before anything can fail: unused,
+   * unexpired, issued to THIS merchant and on THIS network. One UPDATE, so two
+   * submissions of the same proof cannot both pass.
+   */
+  const consumed = await prisma.kybChallenge.updateMany({
+    where: { challenge, merchantId, network: kybNetwork(), usedAt: null, expiresAt: { gt: new Date() } },
+    data: { usedAt: new Date() },
+  });
+  if (consumed.count !== 1) {
     throw new KybRefusal("This verification request has expired or was already used. Start again.", "challenge_unknown");
   }
-  // Single use, consumed before anything can fail, so a proof cannot be
-  // replayed by resubmitting after an error.
-  challenges.delete(challenge);
+  const pending = await prisma.kybChallenge.findUniqueOrThrow({
+    where: { challenge },
+    select: { mode: true },
+  }) as { mode: ProofMode };
 
   const { sdk, node } = await loadSdk();
   let vp: InstanceType<Sdk["VerifiablePresentation"]>;
@@ -324,7 +351,8 @@ export async function verifyKybPresentation(presentationJson: string, challenge:
     accountAddress,
     block: String(block),
     gleif,
-    ref: pending.ref,
+    validUntil: window.untilExclusive,
+    merchantId,
   };
 }
 
