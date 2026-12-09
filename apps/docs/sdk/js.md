@@ -110,6 +110,27 @@ the signature happens where it can.
 closed successfully so you can refresh. Grant access on the
 `mandate.authorized` webhook, which arrives whether or not the payer stayed.
 
+## Versions: what an upgrade changes
+
+The package is the **frame**: the button, and the panel or popup the
+authorization opens in. **What appears inside it is served by Sweep**, fresh
+on every open. So most improvements reach your payers without you changing
+anything:
+
+| Change | Comes from | Needs a new version? |
+| --- | --- | --- |
+| The authorization page: its layout, wording, chains, error messages | Sweep's servers | **No.** Live as soon as Sweep deploys it |
+| **✓ Verified on CONCORDIUM** once your business is [verified](/hosted/verification) | Sweep's servers | **No** |
+| The button, the panel, how they open and close | this package | **Yes** |
+
+Upgrade the pinned version in your `<script>` tag only for the last row, and
+read the release first.
+
+**Use 0.2.6 or later.** From 0.2.6 the panel grows to fit the page inside it,
+up to the height of the screen. On 0.2.5 it keeps a fixed height, so on a
+short laptop screen the payer scrolls inside the panel to reach the bottom of
+the page, where the verified mark sits. Nothing else breaks on 0.2.5.
+
 ## What it deliberately does not do
 
 - **No iframe for `mount()`.** The *hosted* checkout page needs a wallet, and

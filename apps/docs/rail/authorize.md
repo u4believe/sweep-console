@@ -14,6 +14,13 @@ repeated.
 The grants are the truth about what is redeemable, not the `chains` you sent.
 Read `granted_chains` on the mandate, or `chain_ids` on `mandate.authorized`.
 
+**A verified business shows it.** Once you've
+[verified your business](/hosted/verification), the page shows
+**✓ Verified on CONCORDIUM** at the bottom, above "Secured by Sweep Console",
+both as a full page and in the [embedded panel](/sdk/js#the-rail-a-panel-over-your-page-not-a-new-tab).
+Nothing to change in your integration: it appears on its own, and disappears
+if your verification expires or is revoked.
+
 ## What it costs them
 
 Signing needs an ERC-7715-capable wallet — MetaMask today. The first grant on a
