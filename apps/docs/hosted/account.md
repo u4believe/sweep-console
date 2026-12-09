@@ -7,6 +7,13 @@ Go to [Sign up](https://www.sweepconsole.xyz/signup) and choose email or Google.
 - **Email**: you verify via a link, where you set a password.
 - **Google**: you are signed in straight away, with no link to open.
 
+## Go live
+
+On the live dashboard, verify your business before anything else: it's what
+turns live access on, and until then you can't create live plans or issue
+live API keys. It takes a company identity on Concordium. See
+[Going live: business verification](/hosted/verification).
+
 ## Set up your authenticator
 
 On the live dashboard, four things need an authenticator app on the account

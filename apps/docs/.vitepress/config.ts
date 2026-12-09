@@ -63,6 +63,7 @@ export default defineConfig({
         items: [
           { text: "Which one do I want?", link: "/" },
           { text: "Your account", link: "/hosted/account" },
+          { text: "Going live: business verification", link: "/hosted/verification" },
         ],
       },
       {
