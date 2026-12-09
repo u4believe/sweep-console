@@ -492,7 +492,7 @@ function Marquee() {
       */}
       <p
         style={{
-          margin: "0 0 14px",
+          margin: "0 0 6px",
           textAlign: "center",
           fontSize: 12,
           fontWeight: 700,
