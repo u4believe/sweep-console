@@ -492,6 +492,9 @@ function Marquee() {
       */}
       <p
         style={{
+          // In front of the hero art, which overflows its box down to here.
+          position: "relative",
+          zIndex: 1,
           margin: "0 0 6px",
           textAlign: "center",
           fontSize: 12,
