@@ -41,7 +41,7 @@ import {
   UsdcMark,
   USDC_TOKEN,
   METAMASK_LOGO_LIGHT,
-  NEAR_TOKEN,
+  NEAR_TOKEN, CONCORDIUM_LOGO_WHITE,
   CIRCLE_LOGO,
   type ChainKey,
 } from "@/components/ui/marks";
@@ -370,7 +370,7 @@ function useScrollReveal(disabled: boolean) {
  *
  * Two identical halves scrolling as one, so the loop has no seam, and the
  * whole thing is aria-hidden: it is a row of logos, not information, and a
- * screen reader reading "Base Arbitrum Optimism Monad USDC MetaMask NEAR"
+ * screen reader reading "Base Arbitrum Optimism Monad USDC MetaMask NEAR Concordium"
  * twice is noise. It stops dead under prefers-reduced-motion — an infinite
  * horizontal scroll is the single worst offender for motion sensitivity.
  */
@@ -404,6 +404,9 @@ const MARQUEE: Array<{
   // NEAR rides the strip as artwork, not a chain: nothing is paid or settled
   // there. It is where a creator's cross-chain withdrawal would route.
   { kind: "logo", label: "NEAR Protocol", src: NEAR_TOKEN, h: 40, showLabel: true },
+  // Business verification runs on Concordium. Its wordmark already spells the
+  // name, so like MetaMask's it takes no label.
+  { kind: "logo", label: "Concordium", src: CONCORDIUM_LOGO_WHITE, h: 22 },
 ];
 
 function Marquee() {

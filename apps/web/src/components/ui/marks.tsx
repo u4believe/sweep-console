@@ -49,6 +49,13 @@ export const CHAIN_ASSET: Partial<Record<ChainKey, string>> = {
 /** NEAR Protocol, which appears in the hero strip rather than as a chain. */
 export const NEAR_TOKEN = `${BASE}/token-near.svg`;
 
+/**
+ * Concordium's official wordmark, white version, from their brand kit's logo
+ * pack, unmodified. Their rules: approved versions only, no recolouring or
+ * effects, white on dark grounds — which is what the hero strip is.
+ */
+export const CONCORDIUM_LOGO_WHITE = `${BASE}/concordium-logo-white.svg`;
+
 export const SWEEP_MARK = `${BASE}/sweep-mark.png`;
 export const USDC_TOKEN = `${BASE}/token-usdc.svg`;
 export const METAMASK_LOGO = `${BASE}/metamask-logo.svg`;
