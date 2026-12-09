@@ -628,7 +628,7 @@ export function AuthorizePage() {
             authorizing, then that it is a verified business. */}
         {view.merchant_verified && (
           <div className="mt-2">
-            <VerifiedBusinessBadge verified={view.merchant_verified} />
+            <VerifiedBusinessBadge />
           </div>
         )}
 

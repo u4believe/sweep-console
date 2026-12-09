@@ -80,21 +80,21 @@ export async function getKybForMerchant(merchantId: string) {
 }
 
 /**
- * What a checkout may show a payer: the verified legal name, or nothing.
+ * Whether a checkout shows the Verified by Concordium badge.
  *
- * Deliberately minimal and public-safe — the legal name and country are what
- * a payer can use to recognise who they are paying; the Concordium account,
- * LEI and registry details stay in the Console. Null unless verified on this
- * deployment's network and still within the identity's validity.
+ * Only the fact and its date: the badge names no company, and the legal name,
+ * registry details and Concordium account stay in the Console. Null unless
+ * verified on this deployment's network and still within the identity's
+ * validity — so a lapsed identity drops the badge by itself.
  */
-export async function publicKybBadge(merchantId: string): Promise<{ legal_name: string; legal_country: string; verified_at: string } | null> {
+export async function publicKybBadge(merchantId: string): Promise<{ verified_at: string } | null> {
   try {
     const row = await prisma.merchantKyb.findUnique({
       where: { merchantId_network: { merchantId, network: kybNetwork() } },
-      select: { legalName: true, legalCountry: true, verifiedAt: true, validUntil: true },
+      select: { verifiedAt: true, validUntil: true },
     });
     if (!row || row.validUntil <= new Date()) return null;
-    return { legal_name: row.legalName, legal_country: row.legalCountry, verified_at: row.verifiedAt.toISOString() };
+    return { verified_at: row.verifiedAt.toISOString() };
   } catch (e) {
     // A badge is an addition to a checkout, never a reason for it to fail:
     // a lookup error shows no badge rather than breaking the payment page.

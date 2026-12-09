@@ -75,7 +75,7 @@ export function PlanShowcase({
   verified,
 }: {
   merchantName: string;
-  /** The merchant's verified legal identity; omitted or null shows no badge. */
+  /** Set when the merchant is a verified business: shows the Verified by Concordium badge. */
   verified?: VerifiedBusiness | null;
   description?: string | null;
   tierOptions: ShowcaseTier[];
@@ -98,7 +98,7 @@ export function PlanShowcase({
       </p>
       {verified && (
         <div style={{ marginBottom: 12 }}>
-          <VerifiedBusinessBadge verified={verified} />
+          <VerifiedBusinessBadge />
         </div>
       )}
       <h1

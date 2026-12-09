@@ -1,3 +1,4 @@
+import { LiveAccessPage } from "@/pages/portal/LiveAccessPage";
 import { Routes, Route, Navigate } from "react-router-dom";
 import { ProtectedRoute } from "@/components/ProtectedRoute";
 import { PublicRoute } from "@/components/PublicRoute";
@@ -102,6 +103,7 @@ export default function App() {
           <Route path="/webhooks" element={<WebhooksPage />} />
           <Route path="/api-keys" element={<ApiKeysPage />} />
           <Route path="/settings" element={<SettingsPage />} />
+          <Route path="/live-access" element={<LiveAccessPage />} />
         </Route>
       </Route>
 

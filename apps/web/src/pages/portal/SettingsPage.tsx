@@ -1,7 +1,7 @@
-import { BusinessVerification } from "@/components/portal/BusinessVerification";
 import { useEffect, useState } from "react";
 import { ChainMark } from "@/components/ui/marks";
-import { useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
+import { VerifiedBusinessBadge } from "@/components/checkout/VerifiedBusinessBadge";
 import { WalletSettings } from "@/components/portal/WalletSettings";
 import { SecuritySettings } from "@/components/portal/SecuritySettings";
 import { useAuth } from "@/context/auth";
@@ -43,7 +43,6 @@ interface WebhookSummary {
 const TABS = [
   { id: "account", label: "Account" },
   { id: "wallet", label: "Payout wallet" },
-  { id: "verification", label: "Business verification" },
   { id: "branding", label: "Branding" },
   { id: "team", label: "Team" },
 ] as const;
@@ -54,8 +53,15 @@ export function SettingsPage() {
   const { refresh } = useAuth();
   const [params, setParams] = useSearchParams();
   const [profile, setProfile] = useState<MerchantProfile | null>(null);
-  const [requestingLive, setRequestingLive] = useState(false);
-  const [liveRequestError, setLiveRequestError] = useState("");
+  // Business verification decides live access on the live deployment, and
+  // whether checkouts carry the Verified by Concordium badge.
+  const [kybVerified, setKybVerified] = useState<boolean | null>(null);
+  useEffect(() => {
+    fetch(`${API_URL}/portal/kyb`, { credentials: "include" })
+      .then((r) => r.json())
+      .then((j: { data?: { status?: string } }) => setKybVerified(j.data?.status === "verified"))
+      .catch(() => setKybVerified(false));
+  }, []);
   const [webhooks, setWebhooks] = useState<WebhookSummary[] | null>(null);
   const [error, setError] = useState("");
   const [name, setName] = useState("");
@@ -119,38 +125,6 @@ export function SettingsPage() {
       setReceiptsError("Could not reach the API server.");
     } finally {
       setSavingReceipts(false);
-    }
-  }
-
-  /**
-   * Ask to be activated for live mode.
-   *
-   * Optimistic on success: the reply carries the timestamp, so the panel
-   * switches to "Requested …" without a refetch. A creator who clicks and sees
-   * nothing change clicks again, and the second request is silently the same
-   * ask — the route reports the FIRST timestamp rather than overwriting it, so
-   * nothing is lost either way, but there is no reason to make them wonder.
-   */
-  async function onRequestLive() {
-    setRequestingLive(true);
-    setLiveRequestError("");
-    try {
-      const res = await fetch(`${API_URL}/portal/live/request`, {
-        method: "POST",
-        credentials: "include",
-        headers: { "Content-Type": "application/json" },
-      });
-      const json = (await res.json()) as { data?: { live?: boolean; requestedAt?: string | null }; error?: { message?: string } };
-      if (!res.ok) throw new ApiError(json.error?.message ?? "Couldn't send the request.");
-      setProfile((prev) =>
-        prev
-          ? { ...prev, isLive: json.data?.live ?? prev.isLive, liveRequestedAt: json.data?.requestedAt ?? prev.liveRequestedAt }
-          : prev
-      );
-    } catch (e) {
-      setLiveRequestError(friendlyError(e, "Couldn't send the request."));
-    } finally {
-      setRequestingLive(false);
     }
   }
 
@@ -237,9 +211,7 @@ export function SettingsPage() {
 
       {tab === "account" && (
         <AccountTab
-          onRequestLive={() => void onRequestLive()}
-          requestingLive={requestingLive}
-          liveRequestError={liveRequestError}
+          kybVerified={kybVerified}
           profile={profile}
           webhooks={webhooks}
           name={name}
@@ -256,8 +228,6 @@ export function SettingsPage() {
       )}
 
       {tab === "wallet" && <WalletTab profile={profile} />}
-
-      {tab === "verification" && <BusinessVerification />}
 
       {tab === "branding" && (
         <ComingSoon
@@ -283,11 +253,9 @@ export function SettingsPage() {
 function AccountTab({
   profile, webhooks, name, setName, onSave, saving, saved, saveError,
   receipts, onReceipts, savingReceipts, receiptsError,
-  onRequestLive, requestingLive, liveRequestError,
+  kybVerified,
 }: {
-  onRequestLive: () => void;
-  requestingLive: boolean;
-  liveRequestError: string;
+  kybVerified: boolean | null;
   profile: MerchantProfile;
   webhooks: WebhookSummary[] | null;
   name: string;
@@ -426,9 +394,9 @@ function AccountTab({
                 done: webhooksReady,
               },
               {
-                label: "Business details for compliance",
-                state: "Not open yet",
-                done: false,
+                label: "Business verification (Concordium)",
+                state: kybVerified === null ? "…" : kybVerified ? "Done" : "Needed",
+                done: Boolean(kybVerified),
               },
             ].map((c) => (
               <div
@@ -457,38 +425,26 @@ function AccountTab({
             correct code entered, refused an API key with "this account is not
             activated for live mode yet" and no way anywhere to ask.
           */}
+          {kybVerified && (
+            <div style={{ marginTop: 20 }}>
+              <VerifiedBusinessBadge />
+            </div>
+          )}
           {profile.isLive ? (
-            <p className="m-0" style={{ fontSize: 12.5, color: "var(--color-neutral-800)", marginTop: 20, lineHeight: 1.6 }}>
-              This account is activated for live mode.
-            </p>
-          ) : profile.liveRequestedAt ? (
-            <p className="m-0" style={{ fontSize: 12.5, color: "var(--color-neutral-800)", marginTop: 20, lineHeight: 1.6 }}>
-              Requested {new Date(profile.liveRequestedAt).toLocaleDateString()}. We review these by
-              hand — activating an account lets it take real money, so a person reads it. You&apos;ll
-              be emailed when it&apos;s done. Asking again won&apos;t move it up the queue.
-            </p>
-          ) : (
             <>
-              <button
-                type="button"
-                className="btn btn-primary"
-                style={{ marginTop: 20, padding: "11px 18px" }}
-                onClick={onRequestLive}
-                disabled={requestingLive}
-              >
-                {requestingLive ? "Sending…" : "Request live access"}
-              </button>
-              <p className="m-0" style={{ fontSize: 11.5, color: "var(--color-neutral-700)", marginTop: 8, lineHeight: 1.5 }}>
-                Reviewed by hand, because activating an account lets it take real money. The
-                checklist above is what we look at — a payout wallet and an authenticator are what
-                you&apos;ll be asked for either way.
+              <p className="m-0" style={{ fontSize: 12.5, color: "var(--color-neutral-800)", marginTop: 20, lineHeight: 1.6 }}>
+                This account is activated for live mode.
               </p>
-              {liveRequestError && (
-                <p className="m-0" style={{ fontSize: 12, color: "var(--color-accent-700)", marginTop: 8 }}>
-                  {liveRequestError}
-                </p>
+              {kybVerified === false && (
+                <Link to="/live-access" className="btn" style={{ marginTop: 12, padding: "9px 16px", display: "inline-block" }}>
+                  Verify your business
+                </Link>
               )}
             </>
+          ) : (
+            <Link to="/live-access" className="btn btn-primary" style={{ marginTop: 20, padding: "11px 18px", display: "inline-block" }}>
+              Request live access
+            </Link>
           )}
         </aside>
       </div>

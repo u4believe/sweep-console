@@ -937,7 +937,7 @@ export function CheckoutShell({ sessionId, sessionToken, plan, tiers, merchant, 
             step where the payer commits money. */}
         {merchant.verified && (
           <div className="mx-auto mb-3 flex w-full justify-center" style={{ maxWidth: 540 }}>
-            <VerifiedBusinessBadge verified={merchant.verified} />
+            <VerifiedBusinessBadge />
           </div>
         )}
         <div

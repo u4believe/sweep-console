@@ -1,4 +1,4 @@
-import { Router } from "express";
+import { Router, type Request, type Response, type NextFunction } from "express";
 import { z } from "zod";
 import { createHash, createHmac, randomBytes } from "crypto";
 import { addMinutes } from "date-fns";
@@ -22,7 +22,7 @@ import {
   PAYOUT_SYMBOLS,
 } from "../lib/chain/near-intents";
 import { recordPayoutProgress, payoutView } from "../lib/portal/cross-chain-payouts";
-import { createKybChallenge, verifyKybPresentation, KybRefusal, businessIdps } from "../lib/kyb/concordium";
+import { createKybChallenge, verifyKybPresentation, KybRefusal, businessIdps, kybNetwork } from "../lib/kyb/concordium";
 import { saveKybVerification, getKybForMerchant } from "../lib/kyb/store";
 import { portalScope } from "../middleware/portalAuth";
 import { prisma, withRetry } from "../lib/prisma";
@@ -340,7 +340,31 @@ const createPlanSchema = z.object({
   metadata: z.record(z.unknown()).optional(),
 });
 
-portalRouter.post("/plans", requireStepUp("plan.create"), async (req, res) => {
+/**
+ * Live plans need a live account. Before the step-up challenge, so a merchant
+ * who cannot create a plan is not asked for a code first. Test mode and the
+ * sandbox are unaffected.
+ */
+async function requireLiveAccess(req: Request, res: Response, next: NextFunction) {
+  if (!isMainnet() || portalScope(req).isTestMode) return next();
+  try {
+    const m = await prisma.merchant.findUnique({
+      where: { id: (req as PortalRequest).merchantDbId },
+      select: { isLive: true },
+    });
+    if (m?.isLive) return next();
+    return err(
+      res,
+      "Verify your business to go live before creating live plans. Open Request live access in Settings.",
+      403,
+      "kyb_required",
+    );
+  } catch (e) {
+    return serverError(res, "portal/plans", e, "We couldn't check your account.");
+  }
+}
+
+portalRouter.post("/plans", requireLiveAccess, requireStepUp("plan.create"), async (req, res) => {
   const dbId = (req as PortalRequest).merchantDbId;
 
   const parsed = createPlanSchema.safeParse(req.body);
@@ -1400,46 +1424,18 @@ portalRouter.post("/live/request", async (req, res) => {
     if (!isMainnet() || merchant.isLive) {
       return ok(res, { data: { live: true, requestedAt: merchant.liveRequestedAt?.toISOString() ?? null } });
     }
-    // Asking twice is not an error — it is the same ask. Report the first one
-    // rather than overwriting it, so the queue keeps its original order.
-    if (merchant.liveRequestedAt) {
-      return ok(res, { data: { live: false, requestedAt: merchant.liveRequestedAt.toISOString() } });
+    // Going live on the live deployment IS business verification: an account
+    // whose company identity verified is activated now; one that has not
+    // verified is sent to do it. Nothing waits in a manual queue any more.
+    if (await activateLiveFromKyb(dbId)) {
+      return ok(res, { data: { live: true, requestedAt: new Date().toISOString() } });
     }
-
-    const requestedAt = new Date();
-    await withRetry(() =>
-      prisma.merchant.update({ where: { id: dbId }, data: { liveRequestedAt: requestedAt } })
+    return err(
+      res,
+      "Verify your business with Concordium to go live.",
+      409,
+      "kyb_required",
     );
-
-    const recipients = adminNotificationRecipients();
-    if (recipients.length === 0) {
-      console.warn(
-        `[portal/live/request] ${merchant.merchantId} asked to go live but no PLATFORM_ADMIN_EMAILS ` +
-          `or SUPPORT_EMAIL is set — no mail sent. The request is recorded; nothing will chase it.`
-      );
-    } else {
-      // After the write, and never fatal: a creator who clicked and saw an
-      // error would click again, and the mail is the least durable half.
-      await sendEmail({
-        to: recipients.join(", "),
-        subject: `Live access requested — ${merchant.name}`,
-        html:
-          `<p><strong>${merchant.name}</strong> &lt;${merchant.email}&gt; (${merchant.merchantId}) ` +
-          `asked to be activated for live mode.</p>` +
-          `<p>Payout wallet: ${merchant.walletAddress ?? "<em>NOT LINKED</em>"}<br>` +
-          `Authenticator: ${merchant.totpConfirmedAt ? "enrolled" : "<strong>not enrolled</strong>"}<br>` +
-          `Plans: ${merchant._count.plans} &middot; Subscriptions: ${merchant._count.subscriptions}<br>` +
-          `Requested: ${requestedAt.toISOString()}</p>` +
-          `<p>Activate from the operator screen, or refuse and tell them why.</p>`,
-        text:
-          `${merchant.name} <${merchant.email}> (${merchant.merchantId}) asked to go live. ` +
-          `Payout wallet: ${merchant.walletAddress ?? "NOT LINKED"}. ` +
-          `Authenticator: ${merchant.totpConfirmedAt ? "enrolled" : "NOT ENROLLED"}.`,
-      }).catch((e) => console.error("[portal/live/request] notification failed:", e));
-    }
-
-    console.log(`[portal/live/request] ${merchant.merchantId} (${merchant.email}) asked to go live`);
-    return ok(res, { data: { live: false, requestedAt: requestedAt.toISOString() } });
   } catch (e) {
     return serverError(res, "portal/live/request", e, "We couldn't send your request.");
   }
@@ -3921,8 +3917,7 @@ portalRouter.post(
           return err(
             res,
             "This account is not activated for live mode yet, so there is no live key to " +
-              "issue. Ask for it under Settings — activation is reviewed by hand, because it " +
-              "lets the account take real money.",
+              "issue. Verify your business under Settings → Request live access to go live.",
             403,
             "not_live"
           );
@@ -4371,15 +4366,71 @@ portalRouter.get("/payouts", async (req, res) => {
 // from its Concordium wallet. Verified here against the chain, then saved, and
 // shown to payers as a badge on the hosted and rail checkouts.
 
+/**
+ * Live access follows business verification on the live deployment: a merchant
+ * whose company identity verifies on mainnet is activated there and then, with
+ * no manual review. The operators are told after the fact, with the company
+ * that was verified, so an activation they would not have made is visible.
+ *
+ * Only ever turns live ON. A lapsed identity hides the badge but leaves the
+ * account live, so a renewal does not fail for a subscriber because the
+ * merchant's paperwork expired.
+ *
+ * Returns whether this call activated the account.
+ */
+async function activateLiveFromKyb(dbId: string): Promise<boolean> {
+  if (!isMainnet() || kybNetwork() !== "mainnet") return false;
+  const kyb = await getKybForMerchant(dbId);
+  if (kyb.status !== "verified" || !kyb.record) return false;
+  const now = new Date();
+  // Conditional on isLive=false, so two verifications racing activate once.
+  const { count } = await withRetry(() =>
+    prisma.merchant.updateMany({
+      where: { id: dbId, isLive: false },
+      data: { isLive: true, liveGrantedAt: now, liveGrantedBy: "kyb:concordium" },
+    })
+  );
+  if (count === 0) return false;
+  await withRetry(() =>
+    prisma.merchant.updateMany({ where: { id: dbId, liveRequestedAt: null }, data: { liveRequestedAt: now } })
+  );
+  const m = await prisma.merchant.findUnique({ where: { id: dbId }, select: { merchantId: true, name: true, email: true } });
+  console.log(`[portal/live] ${m?.merchantId} activated for live by Concordium business verification (${kyb.record.legal_name})`);
+  const recipients = adminNotificationRecipients();
+  if (recipients.length && m) {
+    const r = kyb.record;
+    await sendEmail({
+      to: recipients.join(", "),
+      subject: `Live access activated — ${m.name}`,
+      html:
+        `<p><strong>${m.name}</strong> &lt;${m.email}&gt; (${m.merchantId}) verified its business through ` +
+        `Concordium and was activated for live mode automatically.</p>` +
+        `<p>Legal name: ${r.legal_name}<br>` +
+        `${r.lei ? `LEI: ${r.lei}<br>` : ""}${r.business_number ? `Registration number: ${r.business_number}<br>` : ""}` +
+        `Country: ${r.legal_country}<br>Identity provider: ${r.identity_provider.name ?? r.identity_provider.index}<br>` +
+        `Concordium account: ${r.concordium_account}</p>` +
+        `<p>Deactivate from the operator screen if this account should not be live.</p>`,
+      text:
+        `${m.name} <${m.email}> (${m.merchantId}) verified its business (${r.legal_name}, ${r.legal_country}) ` +
+        `through Concordium and was activated for live mode automatically.`,
+    }).catch((e) => console.error("[portal/live] activation notice failed:", e));
+  }
+  return true;
+}
+
 // ─── GET /portal/kyb ──────────────────────────────────────────────────────────
 
 portalRouter.get("/kyb", async (req, res) => {
   try {
     const dbId = (req as PortalRequest).merchantDbId;
     const kyb = await getKybForMerchant(dbId);
+    const m = await prisma.merchant.findUnique({ where: { id: dbId }, select: { isLive: true } });
     return ok(res, {
       data: {
         ...kyb,
+        // On the sandbox there is nothing to unlock: it is live by definition.
+        live: !isMainnet() || Boolean(m?.isLive),
+        verification_required_for_live: isMainnet(),
         // What the wallet must hold, so the page can say so before asking.
         accepted_identity_providers: businessIdps(),
       },
@@ -4425,7 +4476,15 @@ portalRouter.post("/kyb/verify", async (req, res) => {
         `(${result.attributes.lei ?? result.attributes.businessNumber}, ${result.attributes.legalCountry}) ` +
         `via IdP ${result.identityProvider.index} on ${result.network}, valid until ${result.validUntil.toISOString().slice(0, 10)}`,
     );
-    return ok(res, { data: await getKybForMerchant(dbId) });
+    await activateLiveFromKyb(dbId);
+    const m = await prisma.merchant.findUnique({ where: { id: dbId }, select: { isLive: true } });
+    return ok(res, {
+      data: {
+        ...(await getKybForMerchant(dbId)),
+        live: !isMainnet() || Boolean(m?.isLive),
+        verification_required_for_live: isMainnet(),
+      },
+    });
   } catch (e) {
     if (e instanceof KybRefusal) {
       console.warn(`[portal/kyb] ${dbId} refused (${e.code}): ${e.message}`);
