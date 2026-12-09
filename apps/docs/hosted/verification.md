@@ -25,8 +25,9 @@ beneficial owner. Global FinReg sets its own price and timing.
 ## Verify
 
 1. In the dashboard, open **Settings** and click **Request live access**.
-2. Choose whether your company has an **LEI**, or proves itself with its
-   **registration number** instead.
+2. Choose **My company has an LEI**, or **Use the registration number
+   instead**. If you're unsure, see [LEI or registration number?](#lei-or-registration-number)
+   below.
 3. Click **Verify with Concordium** and approve the request in your wallet.
    Pick the account created from your company identity.
 
@@ -37,6 +38,41 @@ That's it. Your account is live, and **Request live access** becomes
 zero-knowledge proof of a few facts about your company, and Sweep checks that
 proof against the Concordium network. No transaction is sent and no CCD is
 needed.
+
+## LEI or registration number?
+
+Both verify your business, and both give you the same result: live access and
+the **Verified on CONCORDIUM** mark. They differ in **which number proves who
+your company is**.
+
+**An LEI (Legal Entity Identifier)** is a 20-character code, such as
+`506700GE1G29325QX363`, that identifies a company worldwide. It's issued by
+organisations accredited by [GLEIF](https://www.gleif.org), the global LEI
+foundation, and renewed every year. Many banks and regulated or international
+companies have one. Most small businesses don't.
+
+**A registration number** is the number your country's company registry gave
+your business when it was incorporated. Examples are the RC number from the
+Corporate Affairs Commission in Nigeria, or the company number from Companies
+House in the UK. Every registered company has one.
+
+| | My company has an LEI | Use the registration number instead |
+| --- | --- | --- |
+| Who it suits | companies that already hold an LEI | every registered company |
+| What your wallet proves | legal name, LEI, country | legal name, registration number, registering authority, country |
+| Checked by Global FinReg when it issues your identity | yes | yes |
+| Also checked by Sweep in the public LEI registry | yes, when you verify and every day after | no: company registries have no common public lookup |
+| What payers see | ✓ Verified on CONCORDIUM | ✓ Verified on CONCORDIUM |
+
+**Which to pick:** use the one that's in your company identity. If you gave
+Global FinReg an LEI when you created it, choose **My company has an LEI**. If
+you entered your company's details instead, choose **Use the registration
+number instead**. Choosing the LEI option for an identity without one fails
+with "Your wallet didn't provide a company identity with an LEI". Nothing is
+lost: switch the option and try again.
+
+**You don't need an LEI to go live.** If your company doesn't have one, the
+registration number is enough.
 
 ## What Sweep learns, and what payers see
 
