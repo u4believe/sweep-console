@@ -933,13 +933,6 @@ export function CheckoutShell({ sessionId, sessionToken, plan, tiers, merchant, 
           Worth about 70px at the top of the step, which is the reason it went:
           the amount and the first action should be visible without scrolling.
         */}
-        {/* Above the card, centred on its width: the first thing read on the
-            step where the payer commits money. */}
-        {merchant.verified && (
-          <div className="mx-auto mb-3 flex w-full justify-center" style={{ maxWidth: 540 }}>
-            <VerifiedBusinessBadge />
-          </div>
-        )}
         <div
           className="mx-auto w-full"
           style={{
@@ -1466,6 +1459,12 @@ export function CheckoutShell({ sessionId, sessionToken, plan, tiers, merchant, 
               amount. */}
         </main>
         </div>
+        {/* Under the card, not inside it: the card still ends at the amount. */}
+        {merchant.verified && (
+          <div className="mx-auto mt-4 flex w-full justify-center" style={{ maxWidth: 540 }}>
+            <VerifiedBusinessBadge />
+          </div>
+        )}
       </div>
     </CheckoutFrame>
   );

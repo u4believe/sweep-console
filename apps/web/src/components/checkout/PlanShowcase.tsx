@@ -96,11 +96,6 @@ export function PlanShowcase({
       >
         {merchantName}
       </p>
-      {verified && (
-        <div style={{ marginBottom: 12 }}>
-          <VerifiedBusinessBadge />
-        </div>
-      )}
       <h1
         className="m-0"
         style={{ fontSize: "clamp(34px, 5vw, 52px)", letterSpacing: "-0.04em", lineHeight: 1.02, marginBottom: 10 }}
@@ -213,6 +208,11 @@ export function PlanShowcase({
       <p className="m-0" style={{ fontSize: 11.5, color: "var(--color-neutral-700)", marginTop: 18 }}>
         {settlementNote()} · gasless renewals · one signature covers every supported chain
       </p>
+      {verified && (
+        <div style={{ marginTop: 14 }}>
+          <VerifiedBusinessBadge />
+        </div>
+      )}
     </div>
   );
 }

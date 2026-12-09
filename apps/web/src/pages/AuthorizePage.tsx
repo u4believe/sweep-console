@@ -401,6 +401,12 @@ export function AuthorizePage() {
         navigate the panel to the marketing site with no way back, stranding
         them inside a box on someone else's page.
       */}
+      {/* Under the checkout, with the provenance line it belongs beside. */}
+      {view?.merchant_verified && (
+        <div className="mt-4 flex justify-center">
+          <VerifiedBusinessBadge />
+        </div>
+      )}
       <p className="mt-3 text-center text-[11px] uppercase tracking-[0.14em] text-gray-600">
         {embedded ? (
           <span>Secured by Sweep Console</span>
@@ -624,13 +630,6 @@ export function AuthorizePage() {
           Recurring payment authorization
         </p>
         <h1 className="mt-2 text-xl font-bold tracking-tight text-gray-900">{view.merchant_name}</h1>
-        {/* Under the name it vouches for: the payer reads who they are
-            authorizing, then that it is a verified business. */}
-        {view.merchant_verified && (
-          <div className="mt-2">
-            <VerifiedBusinessBadge />
-          </div>
-        )}
 
         <div className="mt-3 border-t border-[color:var(--color-neutral-900)]" />
 

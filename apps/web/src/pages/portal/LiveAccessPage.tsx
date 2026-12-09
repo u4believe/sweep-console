@@ -139,7 +139,10 @@ export function LiveAccessPage() {
       <>
         {header}
         <section style={{ padding: "40px 32px" }}>
-          <VerifiedBusinessBadge height={56} />
+          <p className="m-0" style={{ fontSize: 22, fontWeight: 700, letterSpacing: "-0.02em" }}>Verified</p>
+          <div style={{ marginTop: 10 }}>
+            <VerifiedBusinessBadge size="md" />
+          </div>
         </section>
       </>
     );
