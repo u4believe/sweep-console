@@ -117,16 +117,45 @@ function intEnv(name: string, fallback: number): number {
 }
 
 /** What the upgrade on this chain needs the address to hold, in wei. */
+/**
+ * MetaMask's own "medium" max fee for a chain, in wei, from its public gas API.
+ *
+ * MetaMask checks the balance against ITS fee suggestion, not the chain's
+ * price, and they differ: on Base mainnet its suggestion was several times the
+ * node's estimate. "medium" because that is the Market setting its
+ * confirmation opens with; "high" would size every Arbitrum top-up past the
+ * ceiling to cover a setting the payer has to choose. Sizing the top-up from the node alone leaves a payer short at
+ * the prompt. Null when the API has nothing for the chain (Arbitrum Sepolia)
+ * or does not answer within 3 s — the node estimate then stands alone.
+ */
+async function metaMaskMaxFee(chainId: number): Promise<bigint | null> {
+  try {
+    const r = await fetch(`https://gas.api.cx.metamask.io/networks/${chainId}/suggestedGasFees`, {
+      signal: AbortSignal.timeout(3_000),
+    });
+    if (!r.ok) return null;
+    const d = (await r.json()) as { medium?: { suggestedMaxFeePerGas?: string } };
+    const gwei = Number(d.medium?.suggestedMaxFeePerGas);
+    if (!Number.isFinite(gwei) || gwei <= 0) return null;
+    return BigInt(Math.ceil(gwei * 1e9));
+  } catch {
+    return null;
+  }
+}
+
 async function requiredWei(source: SourceChain): Promise<bigint> {
   const client = getSourceClient(source);
   const units = GAS_UNITS[source.key] ?? 300_000n;
-  let maxFee: bigint;
+  let nodeMaxFee: bigint;
   try {
     const fees = await client.estimateFeesPerGas();
-    maxFee = fees.maxFeePerGas ?? (await client.getGasPrice()) * 2n;
+    nodeMaxFee = fees.maxFeePerGas ?? (await client.getGasPrice()) * 2n;
   } catch {
-    maxFee = (await client.getGasPrice()) * 2n;
+    nodeMaxFee = (await client.getGasPrice()) * 2n;
   }
+  // Whichever is higher: what the chain charges, or what MetaMask will ask.
+  const mm = await metaMaskMaxFee(source.chain.id);
+  const maxFee = mm !== null && mm > nodeMaxFee ? mm : nodeMaxFee;
   // 25% headroom on top of the wallet's own worst case: a fee that moves
   // between our estimate and the prompt must not leave the payer short.
   return (units * maxFee * 125n) / 100n + (L1_FEE_BUFFER[source.key] ?? 0n);

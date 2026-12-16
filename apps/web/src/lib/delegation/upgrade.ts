@@ -158,6 +158,20 @@ export async function ensureSmartAccount(
     try {
       const r = await withTimeout(beforePrompt(chainId), 90_000);
       console.info(`[upgrade] chain ${chainId} — gas top-up:`, r);
+      /**
+       * WAIT FOR THE WALLET TO SEE IT, then a moment more.
+       *
+       * The top-up is confirmed on-chain before this returns, but MetaMask
+       * refreshes balances on its own schedule. Opening the prompt at once
+       * meant it could still show 0 ETH and "insufficient funds" — observed on
+       * OP Sepolia, with the gas already in the account — leaving the payer
+       * nothing to press but Reject. Ask the wallet's own provider until it
+       * reports the funds, then give its display a few seconds to follow.
+       */
+      if ((r as { funded?: boolean } | undefined)?.funded) {
+        await waitForWalletBalance(client, address);
+        await sleep(3_000);
+      }
     } catch (e) {
       console.info(`[upgrade] chain ${chainId} — no gas top-up (${e instanceof Error ? e.message : String(e)}); the wallet pays`);
     }
@@ -238,4 +252,18 @@ function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
       (e) => { clearTimeout(t); reject(e); },
     );
   });
+}
+
+/** Poll the wallet's own provider until it reports a non-zero balance (max ~20 s). */
+async function waitForWalletBalance(client: Client, address: Address): Promise<void> {
+  for (let i = 0; i < 20; i++) {
+    try {
+      const hex = (await client.request({ method: "eth_getBalance", params: [address, "latest"] } as never)) as string;
+      if (BigInt(hex) > 0n) return;
+    } catch {
+      // A wallet that will not answer is not a reason to stall: fall through.
+      return;
+    }
+    await sleep(1_000);
+  }
 }
