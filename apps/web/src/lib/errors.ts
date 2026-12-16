@@ -15,6 +15,32 @@
 
 const GENERIC = "Something went wrong. Please try again.";
 
+const API_URL = import.meta.env.VITE_API_URL ?? "http://localhost:4000";
+
+/**
+ * Send the raw text of an error to the server log, never to the screen.
+ *
+ * Fire-and-forget: text/plain so the browser sends it without a CORS
+ * preflight, keepalive so it survives the page navigating away, and every
+ * failure swallowed — logging must never become a second error. The server
+ * caps size and rate (see /client-errors).
+ */
+export function logToServer(context: string, e: unknown): void {
+  try {
+    const raw = e instanceof Error ? `${e.name}: ${e.message}` : typeof e === "string" ? e : JSON.stringify(e);
+    if (!raw) return;
+    const path = typeof window !== "undefined" ? window.location.pathname : "";
+    void fetch(`${API_URL}/client-errors`, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain" },
+      body: `${context} ${path} | ${raw}`.slice(0, 2000),
+      keepalive: true,
+    }).catch(() => undefined);
+  } catch {
+    // Nothing: this is diagnostics.
+  }
+}
+
 /**
  * An error whose message has already been through `messageOfResponse`, so it is
  * known to be safe to render: either our API's own 4xx explanation, or the
@@ -71,6 +97,29 @@ const USER_FACING: { test: RegExp; say: string }[] = [
       "Your wallet can't authorize recurring permissions. This needs MetaMask v13.23.0 or " +
       "newer — check Settings → About in MetaMask and update if it is older. If it is current, " +
       "switch this account to a smart account from the MetaMask account menu and try again.",
+  },
+  {
+    // Thrown by upgrade.ts before any prompt, when another wallet app has
+    // already set this account up on this network.
+    test: /different kind of smart account/i,
+    say:
+      "This account was set up by another wallet app (such as Coinbase Wallet) on this network, " +
+      "so MetaMask can't use it here. Switch it back to a standard account in that app, or use a " +
+      "different account. Nothing was charged.",
+  },
+  {
+    test: /spending permissions aren't available on chain/i,
+    say: "Recurring payments aren't available on this network yet. Choose another network.",
+  },
+  {
+    test: /upgrade didn't confirm on-chain in time/i,
+    say: "Your wallet's one-time setup on this network didn't finish in time. Please try again.",
+  },
+  {
+    test: /refused this permission after you approved it/i,
+    say:
+      "MetaMask refused this permission after you approved it. Please update MetaMask, or use a " +
+      "different wallet, and try again. Nothing was charged.",
   },
   {
     test: /does not support|not supported|unsupported (chain|method)/i,
@@ -154,7 +203,10 @@ export function friendlyError(e: unknown, fallback = GENERIC): string {
   if (e instanceof ApiError) return e.message;
 
   const raw = e instanceof Error ? e.message : typeof e === "string" ? e : "";
-  if (raw) console.error("[sweep]", e);
+  if (raw) {
+    console.error("[sweep]", e);
+    logToServer("[client-error]", e);
+  }
 
   for (const { test, say } of USER_FACING) {
     if (test.test(raw)) return say;

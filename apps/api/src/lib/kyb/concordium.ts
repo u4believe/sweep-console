@@ -251,7 +251,11 @@ export async function verifyKybPresentation(
   try {
     publicData = await sdk.getPublicData(client, sdkNetwork, vp, block);
   } catch (e) {
-    throw new KybRefusal(`The credential could not be confirmed on-chain: ${String(e)}`, "onchain");
+    console.warn("[kyb] getPublicData failed:", e);
+    throw new KybRefusal(
+      "We couldn't confirm your company credential on the Concordium network. Please try again in a moment.",
+      "onchain",
+    );
   }
   /**
    * Validity, computed HERE with the protocol's meaning — not the SDK's status.
@@ -297,7 +301,11 @@ export async function verifyKybPresentation(
   try {
     request = sdk.verifyPresentation(vp, globalContext, publicData.map((p) => p.inputs)) as never;
   } catch (e) {
-    throw new KybRefusal(`The proof is not valid: ${String(e)}`, "invalid_proof");
+    console.warn("[kyb] verifyPresentation failed:", e);
+    throw new KybRefusal(
+      "Your wallet's proof didn't check out. Please try again, and pick the account created from your company identity.",
+      "invalid_proof",
+    );
   }
   if (request.challenge !== challenge) {
     throw new KybRefusal("This proof was made for a different request.", "challenge_mismatch");

@@ -106,3 +106,16 @@ export const chargeLimiter = rateLimit({
   limit: 60,
   keyGenerator: byApiKeyOrIp,
 });
+
+/**
+ * Browser error reports (POST /client-errors). Unauthenticated by nature — a
+ * payer who hits an error has no session to prove — so it is held to a level
+ * no real page reaches: a few errors a minute from one address. Past that the
+ * reports are dropped, which costs nothing but a log line.
+ */
+export const clientErrorLimiter = rateLimit({
+  ...base,
+  windowMs: 60_000,
+  limit: 20,
+  keyGenerator: ipKey,
+});

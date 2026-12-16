@@ -1,3 +1,4 @@
+import { friendlyError } from "@/lib/errors";
 import { useState } from "react";
 import { ExternalWalletVerify } from "./ExternalWalletVerify";
 import { ErrorNote } from "./primitives";
@@ -116,7 +117,7 @@ export function WalletSettings({ initialAddress, walletType, addressVerifiedAt }
         }
       });
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Couldn't start the upgrade");
+      setError(friendlyError(e, "Couldn't start the upgrade. Please try again."));
       setMode("view");
     }
   }
@@ -238,7 +239,7 @@ export function WalletSettings({ initialAddress, walletType, addressVerifiedAt }
         }
       });
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to re-link wallet");
+      setError(friendlyError(e, "Couldn't re-link your wallet. Please try again."));
       setMode("view");
     }
   }

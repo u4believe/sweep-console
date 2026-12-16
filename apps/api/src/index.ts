@@ -23,7 +23,7 @@ import { authorizeRouter } from "./routes/authorize";
 import { devRouter } from "./routes/dev";
 import { IS_DEV, DEV_ROUTES_ENABLED } from "./lib/env";
 import { circleWebhooksRouter } from "./routes/circle-webhooks";
-import { apiLimiter, authLimiter } from "./middleware/rateLimit";
+import { apiLimiter, authLimiter, clientErrorLimiter } from "./middleware/rateLimit";
 import { startBillingEngine } from "./billing/scheduler";
 import { prisma } from "./lib/prisma";
 import { isMainnet } from "./lib/gateway/chains";
@@ -147,6 +147,21 @@ app.use(cookieParser());
 app.use("/circle-webhooks", circleWebhooksRouter);
 
 app.use(express.json());
+
+/**
+ * Raw error text from the browser, for the log only.
+ *
+ * Payers and merchants see a plain sentence on screen; the wallet's or
+ * library's own words (viem's request dump, an RPC message) come here instead
+ * so they can still be read. text/plain so the page can send it without a
+ * CORS preflight; capped at 2 KB, rate limited per address, and flattened to
+ * one line so a crafted report cannot forge extra log entries. Always 204.
+ */
+app.post("/client-errors", clientErrorLimiter, express.text({ limit: "2kb", type: "text/plain" }), (req, res) => {
+  const text = typeof req.body === "string" ? req.body : "";
+  if (text) console.warn(`[client-error] ${text.replace(/[\r\n\t]+/g, " ").slice(0, 2000)}`);
+  res.status(204).end();
+});
 
 // Health check
 app.get("/health", (_req, res) => {

@@ -37,7 +37,6 @@ import { Spinner, ActivityBar } from "@/components/ui/Spinner";
 import { enableCrossChain, fetchGrantPlan, revokeGrant, saveDelegation, reportGrantDiagnostic } from "@/lib/gateway";
 import type { GrantTarget } from "@/lib/gateway";
 import { friendlyError } from "@/lib/errors";
-import { isSandboxBuild } from "@/lib/mode";
 
 // Exported so the shell can skip the whole "04 Automatic renewal" step rather
 // than rendering its heading above nothing. VITE_ vars are inlined at BUILD time,
@@ -92,11 +91,10 @@ type State = "checking" | "ineligible" | "ready" | "fallback";
  * why a test failed is a cost with no benefit.
  */
 function describeError(e: unknown): string {
-  const friendly = friendlyError(e, "We couldn't turn on automatic renewals.");
-  if (!isSandboxBuild()) return friendly;
-  const raw = e instanceof Error ? e.message : typeof e === "string" ? e : "";
-  // Only when the friendly text is the fallback: an ApiError already said it.
-  return raw && !friendly.includes(raw) ? `${friendly} (${raw.slice(0, 220)})` : friendly;
+  // The plain sentence only, on every build. The raw wallet text goes to the
+  // server log (friendlyError sends it), where it can be read without a payer
+  // ever seeing a stack trace.
+  return friendlyError(e, "We couldn't turn on automatic renewals.");
 }
 
 /**

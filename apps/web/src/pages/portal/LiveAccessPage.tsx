@@ -1,3 +1,4 @@
+import { friendlyError, logToServer } from "@/lib/errors";
 import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { PageHeader } from "@/components/portal/PageHeader";
@@ -85,13 +86,12 @@ export function LiveAccessPage() {
       } catch (e) {
         // The wallet refuses when it holds no identity that can answer: no
         // company identity yet, or one without an LEI when the LEI was asked.
-        const raw = e instanceof Error ? e.message : String(e);
+        logToServer("[kyb-wallet]", e);
         throw new Error(
           (mode === "lei"
             ? "Your wallet didn't provide a company identity with an LEI. If your company was verified without one, choose “Use the registration number instead” and try again."
             : "Your wallet didn't provide a company identity.") +
-            ` Pick an account created from your ${state?.network === "testnet" ? "Test IDP (Business)" : "Global FinReg"} company identity.` +
-            (raw ? `\n\nWallet: ${raw}` : ""),
+            ` Pick an account created from your ${state?.network === "testnet" ? "Test IDP (Business)" : "Global FinReg"} company identity.`,
         );
       }
 
@@ -106,7 +106,12 @@ export function LiveAccessPage() {
       if (!v.ok || !vj.data) throw new Error(vj.error?.message ?? "Verification failed.");
       setState(vj.data);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      // Our own messages (the server's refusals, the wallet sentence above)
+      // are written for the merchant. Anything else — a dropped connection,
+      // a library error — becomes a plain sentence; its raw text is logged.
+      setError(
+        e instanceof Error && !(e instanceof TypeError) ? e.message : friendlyError(e, "Verification didn't complete. Please try again."),
+      );
     } finally {
       setStage("idle");
     }
