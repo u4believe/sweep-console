@@ -25,6 +25,7 @@ import { settlementIsSeparate } from "../lib/chain/signers";
 import { INTERVAL_SECONDS } from "../lib/checkout/complete";
 import { directSettlementEnabled, settlementPayees } from "../lib/chain/direct-settlement";
 import { WALLET_SELECT, walletFor } from "../lib/merchant-wallet";
+import { topUpForUpgrade } from "../lib/gas-topup";
 
 export const customerPortalRouter = Router();
 
@@ -440,6 +441,86 @@ const grantBodySchema = z.object({
 });
 
 const grantSchema = z.intersection(grantProofSchema, grantBodySchema);
+
+// ─── Gas for the one-time upgrade, when adding chains later ───────────────────
+//
+// A subscriber adding a chain from the portal hits the same EIP-7702 upgrade as
+// at checkout, so they get the same top-up (lib/gas-topup.ts), on the same
+// proofs as the grant routes below: who they are, and that it is the wallet
+// this subscription or authorization pays from. Always 200 with
+// { funded, reason }; a refusal means they pay the few cents themselves.
+const portalGasTopUpSchema = z.object({
+  wallet_address: z.string().regex(/^0x[a-fA-F0-9]{40}$/),
+  chain_id: z.number().int().positive(),
+  email: z.string().optional(),
+  email_token: z.string().optional(),
+  session_id: z.string().optional(),
+  session_token: z.string().optional(),
+});
+
+customerPortalRouter.post("/subscriptions/:id/gas-topup", async (req, res) => {
+  const parsed = portalGasTopUpSchema.safeParse(req.body);
+  if (!parsed.success) return err(res, "Invalid gas top-up request", 422);
+  const d = parsed.data;
+  try {
+    const sub = await loadGrantableSubscription(d as GrantProof, req.params.id as string);
+    if (!sub) return err(res, "Subscription not found", 404, "not_found");
+    if (sub.status === "cancelled") return ok(res, { data: { funded: false, reason: "inactive" } });
+    if (sub.walletAddress.toLowerCase() !== d.wallet_address.toLowerCase()) {
+      return err(res, "Use the wallet this subscription pays from.", 409, "wallet_mismatch");
+    }
+    const result = await topUpForUpgrade({
+      address: d.wallet_address,
+      chainId: d.chain_id,
+      merchantId: sub.merchantId,
+      ref: sub.subscriptionId,
+      periodAmount: sub.amount ?? 0n,
+      offeredChainIds: supportedSourceChains().map((c) => c.chain.id),
+    });
+    return ok(res, { data: result });
+  } catch (e) {
+    return serverError(res, "customer-portal/gas-topup", e, "We couldn't check gas for this chain.");
+  }
+});
+
+customerPortalRouter.post("/mandates/:id/gas-topup", async (req, res) => {
+  const parsed = portalGasTopUpSchema.safeParse(req.body);
+  if (!parsed.success) return err(res, "Invalid gas top-up request", 422);
+  const d = parsed.data;
+  if (!d.email || !verifyEmailToken(d.email_token, d.email)) return err(res, "Verify your email first.", 403);
+  try {
+    const normalized = normalizeEmail(d.email);
+    const m = await prisma.mandate.findFirst({
+      where: {
+        mandateId: req.params.id as string,
+        ...payerScope(),
+        OR: [{ customer: { is: { email: normalized } } }, { verifiedEmail: normalized }],
+      },
+      select: { mandateId: true, merchantId: true, chains: true, status: true, expiresAt: true, walletAddress: true, maxAmount: true },
+    });
+    if (!m) return err(res, "Authorization not found", 404, "not_found");
+    if (m.status !== "active" || m.expiresAt.getTime() < Date.now()) {
+      return ok(res, { data: { funded: false, reason: "inactive" } });
+    }
+    if (m.walletAddress && !sameAddress(m.walletAddress, d.wallet_address)) {
+      return err(res, "That is not the wallet this authorization pays from.", 409, "wallet_mismatch");
+    }
+    const offered = supportedSourceChains()
+      .filter((c) => m.chains.map((k) => k.toLowerCase()).includes(c.key))
+      .map((c) => c.chain.id);
+    const result = await topUpForUpgrade({
+      address: d.wallet_address,
+      chainId: d.chain_id,
+      merchantId: m.merchantId,
+      ref: m.mandateId,
+      periodAmount: m.maxAmount,
+      offeredChainIds: offered,
+    });
+    return ok(res, { data: result });
+  } catch (e) {
+    return serverError(res, "customer-portal/mandate-gas-topup", e, "We couldn't check gas for this chain.");
+  }
+});
 
 customerPortalRouter.post("/subscriptions/:id/grant", async (req, res) => {
   const parsed = grantSchema.safeParse(req.body);

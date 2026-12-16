@@ -1,3 +1,4 @@
+import { logGasTopUpStatus } from "./lib/gas-topup";
 import "dotenv/config";
 import dns from "dns";
 // WSL2 cannot reach IPv6 external addresses — prefer IPv4 for all DNS lookups
@@ -285,6 +286,9 @@ async function start() {
   }
   const server = app.listen(PORT, () => {
     console.log(`[api] Sweep Console API running on port ${PORT}`);
+    // Whether upgrade gas is covered, and the gas wallet's balances. Async and
+    // never fatal: it reads four chains, and a slow RPC must not delay boot.
+    void logGasTopUpStatus();
     /**
      * The mode and the host links will carry, on the first lines of the log.
      *

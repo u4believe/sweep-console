@@ -521,6 +521,19 @@ export function portalMandateGrantPlan(
   });
 }
 
+/** Upgrade gas for a chain a subscriber adds from the portal (subscription or authorization). */
+export async function portalRequestGasTopUp(
+  kind: "subscriptions" | "mandates",
+  id: string,
+  body: { email: string; email_token: string; wallet_address: string; chain_id: number }
+): Promise<GasTopUpAnswer> {
+  const r = await request<{ data: GasTopUpAnswer }>(`/customer/portal/${kind}/${id}/gas-topup`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+  return r.data;
+}
+
 export function portalSaveMandateGrant(
   email: string,
   emailToken: string,

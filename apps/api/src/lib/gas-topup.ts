@@ -262,3 +262,32 @@ export async function topUpForUpgrade(input: {
     return { funded: false, reason: "send_failed", detail: message.slice(0, 200) };
   }
 }
+
+/**
+ * One startup line saying whether top-ups are on, and if so the gas wallet's
+ * address and balance on every chain — so "is it working?" is answered by the
+ * deploy log, and an empty chain shows before a payer finds it. Never throws.
+ */
+export async function logGasTopUpStatus(): Promise<void> {
+  try {
+    if (process.env.GAS_TOPUP_ENABLED !== "true") {
+      console.log("[gas-topup] OFF (GAS_TOPUP_ENABLED is not \"true\") — payers pay their own upgrade gas");
+      return;
+    }
+    if (!gasTopUpEnabled()) {
+      console.warn("[gas-topup] OFF — GAS_TOPUP_ENABLED is true but GAS_TOPUP_PRIVATE_KEY is missing or not a 0x-prefixed 32-byte key");
+      return;
+    }
+    const address = privateKeyToAccount(process.env.GAS_TOPUP_PRIVATE_KEY as Hex).address;
+    const parts = await Promise.all(
+      supportedSourceChains().map(async (src) => {
+        const bal = await getSourceClient(src).getBalance({ address }).catch(() => null);
+        const unit = src.chain.nativeCurrency.symbol;
+        return `${src.key}=${bal === null ? "unreadable" : `${Number(bal) / 1e18} ${unit}`}${bal === 0n ? " (EMPTY)" : ""}`;
+      }),
+    );
+    console.log(`[gas-topup] ON — gas wallet ${address}: ${parts.join(", ")}`);
+  } catch (e) {
+    console.warn("[gas-topup] status check failed:", e);
+  }
+}

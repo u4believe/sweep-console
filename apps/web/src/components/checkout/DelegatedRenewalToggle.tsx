@@ -34,7 +34,7 @@ import { ChainMark } from "@/components/ui/marks";
 import { describeGrantFailure, grantDebugEnabled, reportGrantFailure } from "@/lib/delegation/diagnostics";
 import { grantRenewalMandates } from "@/lib/delegation/grantMandates";
 import { Spinner, ActivityBar } from "@/components/ui/Spinner";
-import { enableCrossChain, fetchGrantPlan, revokeGrant, saveDelegation, reportGrantDiagnostic } from "@/lib/gateway";
+import { requestCheckoutGasTopUp, enableCrossChain, fetchGrantPlan, revokeGrant, saveDelegation, reportGrantDiagnostic } from "@/lib/gateway";
 import type { GrantTarget } from "@/lib/gateway";
 import { friendlyError } from "@/lib/errors";
 
@@ -306,6 +306,17 @@ export function DelegatedRenewalToggle({
               setProgress({ done: index, total });
               setSigningChainId(chainId);
             },
+            // Sweep covers each chain's one-time upgrade gas where the payer
+            // holds none. This switch walks every chain, so it is the screen
+            // where a payer with no gas anywhere needs it most.
+            (chainId) =>
+              requestCheckoutGasTopUp(sessionId, {
+                session_token: sessionToken,
+                wallet_address: walletAddress,
+                chain_id: chainId,
+                email: email ?? undefined,
+                email_token: emailToken ?? undefined,
+              }),
           );
 
       const failedIds = new Set(failures.map((f) => f.target.chain_id));

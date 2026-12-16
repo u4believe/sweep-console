@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useConnectorClient } from "wagmi";
-import {
+import { requestCheckoutGasTopUp,
   activateCrossChain,
   fetchGrantPlan,
   fetchSweepStatus,
@@ -215,6 +215,16 @@ export function GatewaySweepPanel({
               ...info,
               post: (body) => reportGrantDiagnostic(sessionId, body),
               walletAddress: walletAddress,
+            }),
+          undefined,
+          // Sweep covers each chain's one-time upgrade gas where the payer has none.
+          (chainId) =>
+            requestCheckoutGasTopUp(sessionId, {
+              session_token: sessionToken,
+              wallet_address: walletAddress,
+              chain_id: chainId,
+              email: email ?? undefined,
+              email_token: emailToken ?? undefined,
             }),
         );
       }

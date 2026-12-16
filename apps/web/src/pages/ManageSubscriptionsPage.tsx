@@ -1,4 +1,4 @@
-import { reportGrantDiagnostic } from "@/lib/gateway";
+import { portalRequestGasTopUp, reportGrantDiagnostic } from "@/lib/gateway";
 import { TestModeBanner } from "@/components/checkout/TestModeBanner";
 import { useState, type JSX, type ReactNode } from "react";
 import { Link } from "react-router-dom";
@@ -353,6 +353,15 @@ export function ManageSubscriptionsPage() {
             post: (body) => reportGrantDiagnostic(m.mandate_id, body),
             walletAddress: address,
           }),
+        undefined,
+        // Sweep covers the one-time upgrade gas on a chain added here, too.
+        (chainId) =>
+          portalRequestGasTopUp("mandates", m.mandate_id, {
+            email: email.trim(),
+            email_token: emailToken,
+            wallet_address: address,
+            chain_id: chainId,
+          }),
       );
       setNotice(
         failures.length > 0
@@ -423,6 +432,15 @@ export function ManageSubscriptionsPage() {
             ...info,
             post: (body) => reportGrantDiagnostic(s.id, body),
             walletAddress: address,
+          }),
+        undefined,
+        // Sweep covers the one-time upgrade gas on a chain added here, too.
+        (chainId) =>
+          portalRequestGasTopUp("subscriptions", s.id, {
+            email: email.trim(),
+            email_token: emailToken,
+            wallet_address: address,
+            chain_id: chainId,
           }),
       );
       setNotice(
@@ -498,6 +516,15 @@ export function ManageSubscriptionsPage() {
             ...info,
             post: (body) => reportGrantDiagnostic(s.id, body),
             walletAddress: address,
+          }),
+        undefined,
+        // Sweep covers the one-time upgrade gas on a chain added here, too.
+        (chainId) =>
+          portalRequestGasTopUp("subscriptions", s.id, {
+            email: email.trim(),
+            email_token: emailToken,
+            wallet_address: address,
+            chain_id: chainId,
           }),
       );
       setNotice(
