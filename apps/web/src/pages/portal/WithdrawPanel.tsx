@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Section } from "@/components/portal/primitives";
 import { WithdrawSection } from "./WithdrawSection";
 import { PayoutRoutesSection } from "./PayoutRoutesSection";
+import { isSandboxBuild } from "@/lib/mode";
 
 /**
  * One withdrawal, two destinations.
@@ -26,6 +27,22 @@ const TABS: Array<{ id: Mode; label: string; hint: string }> = [
 
 export function WithdrawPanel({ walletId }: { walletId: string }) {
   const [mode, setMode] = useState<Mode>("same");
+
+  /**
+   * No cross-chain path on the sandbox.
+   *
+   * Cross-chain withdrawals run on NEAR Intents, which has no test network,
+   * so on the sandbox the tab could only ever fail. Showing it there suggested
+   * a feature a creator could try and could not. The sandbox gets the plain
+   * withdrawal alone — no tab bar, since one tab is not a choice.
+   */
+  if (isSandboxBuild()) {
+    return (
+      <Section title="Withdraw revenue">
+        <WithdrawSection walletId={walletId} embedded />
+      </Section>
+    );
+  }
 
   return (
     <Section title="Withdraw revenue">
