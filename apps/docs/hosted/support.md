@@ -18,11 +18,8 @@ answer it in one reply.
 Paying is **gasless on every chain** — the platform submits each transaction and
 covers its gas.
 
-The one exception is a wallet's **one-time smart-account setup** on each chain,
-which the wallet sends from the subscriber's own address and so needs a little
-of that chain's gas token. **If the subscriber has none there, Sweep sends just
-enough first**, so the setup is free too. That happens once per address per
-chain, for a subscriber who proved their email and who holds a full billing
-period of USDC on at least one supported chain. A subscriber who already holds gas on that chain
-pays the few cents themselves. Either way it's never charged again for that
-chain.
+That includes the wallet's **one-time smart-account setup** on each chain. The
+setup is sent from the subscriber's own address, so when that address holds no
+gas on the chain, **Sweep sends what the setup needs just before it**. This is
+done once per address per chain, for a subscriber who proved their email and
+who holds a full billing period of USDC on at least one supported chain.
