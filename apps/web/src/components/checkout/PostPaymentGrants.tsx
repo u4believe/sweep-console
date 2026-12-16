@@ -3,7 +3,7 @@ import { useConnectorClient } from "wagmi";
 import { getSupportedDelegationChainIds } from "@/lib/delegation/capabilities";
 import { reportGrantFailure } from "@/lib/delegation/diagnostics";
 import { grantRenewalMandates } from "@/lib/delegation/grantMandates";
-import { fetchSubscriptionGrantPlan, reportGrantDiagnostic, saveSubscriptionDelegation } from "@/lib/gateway";
+import { requestCheckoutGasTopUp, fetchSubscriptionGrantPlan, reportGrantDiagnostic, saveSubscriptionDelegation } from "@/lib/gateway";
 import type { GrantProof, GrantTarget } from "@/lib/gateway";
 import { Spinner, ActivityBar } from "@/components/ui/Spinner";
 
@@ -91,6 +91,17 @@ export function PostPaymentGrants({
             ...info,
             post: (body) => reportGrantDiagnostic(subscriptionId, body),
             walletAddress: walletAddress,
+          }),
+        undefined,
+        // The fallback chains get their upgrade gas covered too, so a payer
+        // whose USDC is on one chain can still authorize the others.
+        (chainId) =>
+          requestCheckoutGasTopUp(sessionId, {
+            session_token: sessionToken,
+            wallet_address: walletAddress,
+            chain_id: chainId,
+            email: email ?? undefined,
+            email_token: emailToken ?? undefined,
           }),
       );
       const failed = new Set(failures.map((f) => f.target.chain_key));

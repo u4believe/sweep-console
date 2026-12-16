@@ -24,8 +24,16 @@ if your verification expires or is revoked.
 ## What it costs them
 
 Signing needs an ERC-7715-capable wallet — MetaMask today. The first grant on a
-chain also performs that wallet's one-time smart-account setup, which the wallet
-submits itself and costs the payer a few cents of gas on that chain.
+chain also performs that wallet's one-time smart-account setup: a transaction
+the wallet sends from the payer's own address, so it needs a little of that
+chain's gas token (ETH on Base, Arbitrum and Optimism; MON on Monad).
+
+**Sweep covers it when the payer has none.** Just before the setup prompt, if
+the payer's address holds no gas on that chain, Sweep sends exactly enough for
+the setup — a few cents at most. It does this once per address per chain, for a
+payer who proved their email and whose USDC, on any of the supported chains,
+covers at least one billing period. A payer who already holds gas there pays
+the few cents themselves, as before.
 
 Every charge after that is **gasless** for them.
 

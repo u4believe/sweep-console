@@ -37,6 +37,7 @@ class PayeeUnavailable extends Error {}
 import { sendRailAuthorizationEmail } from "../lib/email/rail-authorization";
 import { notifyGrantAdded } from "../lib/rail-grant-events";
 import { supportedSourceChains } from "../lib/gateway/chains";
+import { topUpForUpgrade } from "../lib/gas-topup";
 import { fireWebhook } from "../lib/webhooks/delivery";
 import {
   requestEmailOtp,
@@ -558,6 +559,51 @@ const completeSchema = z.object({
 // Flips the mandate to active once at least one chain is signed, and tells the
 // developer. Separate from /grant because a subscriber may sign several chains
 // and we only want one event.
+// ─── POST /authorize/:mandate_id/gas-topup ────────────────────────────────────
+//
+// Just enough native gas for the payer's one-time smart-account upgrade on a
+// chain where they hold none, so authorizing is free. Same proofs as /grant —
+// session token AND a proved email — and every limit lives in topUpForUpgrade.
+// Always answers 200 with { funded, reason }: a refusal means the payer pays
+// the upgrade gas as before, never that the authorization fails.
+const gasTopUpSchema = z.object({
+  session_token: z.string().min(1),
+  email_token: z.string().optional(),
+  wallet_address: z.string().regex(/^0x[a-fA-F0-9]{40}$/),
+  chain_id: z.number().int().positive(),
+});
+
+authorizeRouter.post("/authorize/:mandate_id/gas-topup", async (req, res) => {
+  const parsed = gasTopUpSchema.safeParse(req.body);
+  if (!parsed.success) return err(res, "Invalid gas top-up request", 422);
+  const d = parsed.data;
+  try {
+    const m = await loadMandate(req.params.mandate_id as string);
+    if (!m) return err(res, "Authorization not found", 404, "not_found");
+    if (m.sessionToken !== d.session_token) return err(res, "Invalid session token", 401);
+    if (m.linkExpiresAt.getTime() < Date.now() || m.status === "revoked" || m.expiresAt.getTime() < Date.now()) {
+      return ok(res, { data: { funded: false, reason: "inactive" } });
+    }
+    if (!m.emailVerifiedAt || !m.verifiedEmail || !verifyEmailToken(d.email_token, m.verifiedEmail)) {
+      return err(res, "Verify your email before authorizing.", 403, "email_unverified");
+    }
+    const offered = supportedSourceChains()
+      .filter((c) => m.chains.includes(c.key))
+      .map((c) => c.chain.id);
+    const result = await topUpForUpgrade({
+      address: d.wallet_address,
+      chainId: d.chain_id,
+      merchantId: m.merchantId,
+      ref: m.mandateId,
+      periodAmount: m.maxAmount,
+      offeredChainIds: offered,
+    });
+    return ok(res, { data: result });
+  } catch (e) {
+    return serverError(res, "authorize/gas-topup", e, "We couldn't check gas for this chain.");
+  }
+});
+
 authorizeRouter.post("/authorize/:mandate_id/complete", async (req, res) => {
   const parsed = completeSchema.safeParse(req.body);
   if (!parsed.success) return err(res, "Invalid request", 422);

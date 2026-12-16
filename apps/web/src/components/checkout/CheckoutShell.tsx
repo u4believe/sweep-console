@@ -18,7 +18,7 @@ import { Spinner, ActivityBar } from "@/components/ui/Spinner";
 import { CheckoutFrame, HAIRLINE } from "./CheckoutFrame";
 import { PlanShowcase } from "./PlanShowcase";
 import { Turnstile, TURNSTILE_ENABLED } from "@/components/Turnstile";
-import {
+import { requestCheckoutGasTopUp,
   enableCrossChain,
   fetchGrantPlan,
   fetchWalletAvailability,
@@ -630,6 +630,16 @@ export function CheckoutShell({ sessionId, sessionToken, plan, tiers, merchant, 
                 ...info,
                 post: (body) => reportGrantDiagnostic(sessionId, body),
                 walletAddress: payAddress,
+              }),
+            undefined,
+            // Sweep covers the one-time upgrade gas where the payer holds none.
+            (chainId) =>
+              requestCheckoutGasTopUp(sessionId, {
+                session_token: sessionToken,
+                wallet_address: payAddress,
+                chain_id: chainId,
+                email: EMAIL_RE.test(email.trim()) ? email.trim() : undefined,
+                email_token: emailToken ?? undefined,
               }),
           );
           /**

@@ -16,8 +16,13 @@ answer it in one reply.
 ## Gas
 
 Paying is **gasless on every chain** — the platform submits each transaction and
-covers gas and the bridge fee.
+covers its gas.
 
-One exception: a wallet's **one-time smart-account setup** on each chain, which
-the wallet submits itself and costs the subscriber a few cents. Never charged
-again for that chain.
+The one exception is a wallet's **one-time smart-account setup** on each chain,
+which the wallet sends from the subscriber's own address and so needs a little
+of that chain's gas token. **If the subscriber has none there, Sweep sends just
+enough first**, so the setup is free too. That happens once per address per
+chain, for a subscriber who proved their email and whose USDC on any supported
+chain covers a billing period. A subscriber who already holds gas on that chain
+pays the few cents themselves. Either way it's never charged again for that
+chain.

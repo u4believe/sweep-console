@@ -1,6 +1,6 @@
 import { VerifiedBusinessBadge } from "@/components/checkout/VerifiedBusinessBadge";
 import { clearWalletStorage } from "@/lib/walletReset";
-import { reportGrantDiagnostic } from "@/lib/gateway";
+import { requestAuthorizationGasTopUp, reportGrantDiagnostic } from "@/lib/gateway";
 import { TestModeBanner } from "@/components/checkout/TestModeBanner";
 import { fetchConfig } from "@/lib/gateway";
 import { type CSSProperties, useCallback, useEffect, useRef, useState } from "react";
@@ -351,6 +351,15 @@ export function AuthorizePage() {
             ...info,
             post: (body) => reportGrantDiagnostic(mandateId, body),
             walletAddress: address,
+          }),
+        undefined,
+        // Sweep covers the one-time upgrade gas where the payer holds none.
+        (chainId) =>
+          requestAuthorizationGasTopUp(mandateId, {
+            session_token: view.session_token,
+            email_token: emailToken,
+            wallet_address: address,
+            chain_id: chainId,
           }),
       );
       // A chain that failed does not cost the subscriber the ones that worked —

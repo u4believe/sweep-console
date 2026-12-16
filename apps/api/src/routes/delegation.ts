@@ -16,7 +16,8 @@ import { getDelegateAddress, decodePeriodTransferTerms, delegationIdentity, mand
 import { settlementIsSeparate } from "../lib/chain/signers";
 import { INTERVAL_SECONDS } from "../lib/checkout/complete";
 import { executeCrossChainActivation } from "../lib/checkout/cctp-activate";
-import { resolveCheckoutCustomer, verifyEmailToken } from "../lib/checkout/identity";
+import { resolveCheckoutCustomer, verifyEmailToken, lookupCustomerByWallet } from "../lib/checkout/identity";
+import { topUpForUpgrade } from "../lib/gas-topup";
 import {
   findWalletConflict,
   walletConflictMessage,
@@ -190,6 +191,55 @@ const grantSchema = z.object({
   period_amount: z.string().regex(/^\d+$/),
   period_duration: z.number().int().positive(),
   expiry: z.number().int().nonnegative(),
+});
+
+// ─── POST /internal/checkout/:session_id/gas-topup ────────────────────────────
+//
+// The hosted checkout's half of free upgrades (see lib/gas-topup.ts). Proof of
+// the payer: the session token, plus EITHER a proved email OR a wallet already
+// linked to a verified customer of this merchant — the two ways the checkout
+// itself admits a payer. Always 200 with { funded, reason }.
+const checkoutGasTopUpSchema = z.object({
+  session_token: z.string().min(1),
+  wallet_address: z.string().regex(ADDRESS_RE),
+  chain_id: z.number().int().positive(),
+  email: z.string().optional(),
+  email_token: z.string().optional(),
+});
+
+delegationRouter.post("/internal/checkout/:session_id/gas-topup", async (req, res) => {
+  const parsed = checkoutGasTopUpSchema.safeParse(req.body);
+  if (!parsed.success) return err(res, "Invalid gas top-up request", 422);
+  const d = parsed.data;
+  try {
+    const session = await prisma.checkoutSession.findUnique({
+      where: { sessionId: req.params.session_id as string },
+      include: { plan: true },
+    });
+    if (!session) return err(res, "Checkout session not found", 404);
+    if (session.sessionToken !== d.session_token) return err(res, "Invalid session token", 401);
+    if (session.expiresAt.getTime() < Date.now()) return ok(res, { data: { funded: false, reason: "inactive" } });
+
+    const emailProved = !!d.email && verifyEmailToken(d.email_token, d.email);
+    const walletProved = emailProved
+      ? true
+      : (await lookupCustomerByWallet(session.merchantId, d.wallet_address)).verified;
+    if (!walletProved) return err(res, "Verify your email first.", 403, "email_unverified");
+
+    const tier = await resolveTier(session.plan, session.tierId);
+    const result = await topUpForUpgrade({
+      address: d.wallet_address,
+      chainId: d.chain_id,
+      merchantId: session.merchantId,
+      ref: session.sessionId,
+      periodAmount: tier.amount,
+      // A hosted plan is offered on every supported chain (see grant-plan).
+      offeredChainIds: supportedSourceChains().map((c) => c.chain.id),
+    });
+    return ok(res, { data: result });
+  } catch (e) {
+    return serverError(res, "checkout/gas-topup", e, "We couldn't check gas for this chain.");
+  }
 });
 
 delegationRouter.post("/internal/checkout/:session_id/delegation", async (req, res) => {

@@ -250,6 +250,18 @@ export function saveDelegation(
   });
 }
 
+/** The hosted checkout's gas top-up for a chain's one-time upgrade. */
+export async function requestCheckoutGasTopUp(
+  sessionId: string,
+  body: { session_token: string; wallet_address: string; chain_id: number; email?: string; email_token?: string }
+): Promise<GasTopUpAnswer> {
+  const r = await request<{ data: GasTopUpAnswer }>(`/internal/checkout/${sessionId}/gas-topup`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+  return r.data;
+}
+
 /// Proactive enable for an Arc-funded subscriber: confirm cross-chain renewals
 /// (the delegations are saved separately). No fee, no activation — the Arc checkout
 /// creates the subscription and links the grants.
@@ -651,6 +663,26 @@ export function saveAuthorizationGrant(
   body: Record<string, unknown>
 ): Promise<{ grant_id: string; chain_id: number; status: string }> {
   return request(`/authorize/${mandateId}/grant`, { method: "POST", body: JSON.stringify(body) });
+}
+
+/** The API's answer to a gas top-up request (see gas-topup on the API). */
+export type GasTopUpAnswer =
+  | { funded: true; amountWei: string; txHash: string; chainId: number }
+  | { funded: false; reason: string; detail?: string };
+
+/**
+ * Ask Sweep to cover the payer's one-time upgrade gas on a chain, on the rail.
+ * Answers whether it did; a refusal just means the wallet pays, as before.
+ */
+export async function requestAuthorizationGasTopUp(
+  mandateId: string,
+  body: { session_token: string; email_token?: string | null; wallet_address: string; chain_id: number }
+): Promise<GasTopUpAnswer> {
+  const r = await request<{ data: GasTopUpAnswer }>(`/authorize/${mandateId}/gas-topup`, {
+    method: "POST",
+    body: JSON.stringify({ ...body, email_token: body.email_token ?? undefined }),
+  });
+  return r.data;
 }
 
 export function completeAuthorization(

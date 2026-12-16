@@ -97,7 +97,19 @@ async function delegationTargetOf(client: Client, address: Address): Promise<str
   return `0x${code.slice(8, 48)}`;
 }
 
-export async function ensureSmartAccount(client: Client, address: Address, chainId: number): Promise<void> {
+export async function ensureSmartAccount(
+  client: Client,
+  address: Address,
+  chainId: number,
+  /**
+   * Runs just before the upgrade prompt, and only when one is about to open:
+   * the account is a plain one that MetaMask can upgrade. The caller uses it
+   * to ask the API for the upgrade's gas (see gas-topup on the API), so the
+   * payer's one paid transaction becomes free. Its failure never blocks the
+   * upgrade — the payer then pays the gas themselves, as before.
+   */
+  beforePrompt?: (chainId: number) => Promise<unknown>
+): Promise<void> {
   // Checked BEFORE prompting. The upgrade is the only gas a subscriber ever pays
   // on this platform, and on a chain the framework is missing from they would pay
   // it and then be refused the permission anyway — charged for nothing. Ask the
@@ -140,6 +152,15 @@ export async function ensureSmartAccount(client: Client, address: Address, chain
         `it back to a standard account in the app that upgraded it (Coinbase Wallet and similar ` +
         `do this), or pay from a different account. Nothing was signed and no gas was spent.`
     );
+  }
+
+  if (beforePrompt) {
+    try {
+      const r = await withTimeout(beforePrompt(chainId), 90_000);
+      console.info(`[upgrade] chain ${chainId} — gas top-up:`, r);
+    } catch (e) {
+      console.info(`[upgrade] chain ${chainId} — no gas top-up (${e instanceof Error ? e.message : String(e)}); the wallet pays`);
+    }
   }
 
   console.info(`[upgrade] chain ${chainId} — prompting EIP-7702 smart-account upgrade for ${address}`);
@@ -206,4 +227,15 @@ export async function ensureSmartAccount(client: Client, address: Address, chain
   throw new Error(
     "Smart account upgrade didn't confirm on-chain in time. Try again, or switch to a smart account manually in MetaMask (account menu → Switch to smart account), then retry."
   );
+}
+
+/** Resolve with the promise, or reject after `ms`: a top-up must not hang a grant. */
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(`timed out after ${ms / 1000}s`)), ms);
+    p.then(
+      (v) => { clearTimeout(t); resolve(v); },
+      (e) => { clearTimeout(t); reject(e); },
+    );
+  });
 }

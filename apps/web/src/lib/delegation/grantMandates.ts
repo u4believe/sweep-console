@@ -244,7 +244,12 @@ export async function grantRenewalMandates(
    *
    * The chain id cannot be misaligned by either, so it is what gets passed.
    */
-  onAttempt?: (info: { index: number; total: number; chainId: number }) => void
+  onAttempt?: (info: { index: number; total: number; chainId: number }) => void,
+  /**
+   * Asks the API to cover a chain's one-time upgrade gas, just before that
+   * upgrade's prompt. Supplied by callers that hold a session to ask with.
+   */
+  topUp?: (chainId: number) => Promise<unknown>
 ): Promise<GrantFailure[]> {
   const now = Math.floor(Date.now() / 1000);
 
@@ -382,7 +387,7 @@ export async function grantRenewalMandates(
       // upgrade this chain first (EIP-7702) if it isn't one there yet. No-op if
       // already upgraded on this specific chain.
       stage = "upgrade";
-      await ensureSmartAccount(client, walletAddress as Address, t.chain_id);
+      await ensureSmartAccount(client, walletAddress as Address, t.chain_id, topUp);
 
       logGrantAttempt(ctx, await readActiveChainId(client));
 

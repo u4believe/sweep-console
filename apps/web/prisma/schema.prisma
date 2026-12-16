@@ -1245,3 +1245,29 @@ model KybChallenge {
 
   @@index([merchantId, createdAt])
 }
+
+/// Native gas sent to a payer so their one-time EIP-7702 smart-account upgrade
+/// is free (see apps/api/src/lib/gas-topup.ts). One row per address per chain,
+/// ever: the unique index is the "funded once" guarantee, and the row is written
+/// BEFORE the transfer so two racing requests cannot both send.
+model GasTopUp {
+  id         String   @id @default(cuid())
+  /// Lower-cased payer address.
+  address    String
+  chainId    Int
+  merchantId String
+  /// The checkout session or mandate the payer was authorizing.
+  ref        String
+  /// Wei sent: the shortfall between what the upgrade needs and what the
+  /// address already held.
+  amountWei  String
+  txHash     String?
+  /// "pending" while sending, then "confirmed" or "failed".
+  status     String   @default("pending")
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@unique([address, chainId])
+  @@index([createdAt])
+  @@index([merchantId, createdAt])
+}
