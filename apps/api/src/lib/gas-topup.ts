@@ -24,9 +24,12 @@
  *      (MetaMask refuses it whatever it holds) — gets nothing.
  *   4. SHORT OF GAS: only the shortfall between what the upgrade needs and what
  *      the address already holds is sent. A payer with enough gas pays as before.
- *   5. CAN PAY: the address's USDC across ALL supported chains covers at least
- *      one billing period. Summed rather than per chain, so a payer whose money
- *      is on one chain can still upgrade the others they authorize as fallbacks.
+ *   5. CAN PAY: at least ONE supported chain holds a full billing period of
+ *      USDC. One chain, not a sum, because a charge is always taken from a
+ *      single chain: 9 USDC on Base plus 1 on Arbitrum cannot pay a 10 USDC
+ *      plan anywhere. But any chain, not the chain being upgraded, so a payer
+ *      whose money is on Base still gets gas for the fallback chains they
+ *      authorize alongside it.
  *   6. ONCE per address per chain, ever — a unique index, reserved before the
  *      transfer so two racing requests cannot both send.
  *   7. CAPPED per day, overall and per merchant, which bounds what a script
@@ -129,8 +132,8 @@ async function requiredWei(source: SourceChain): Promise<bigint> {
   return (units * maxFee * 125n) / 100n + (L1_FEE_BUFFER[source.key] ?? 0n);
 }
 
-/** The address's USDC summed across every supported chain, in micro-USDC. */
-async function usdcAcrossChains(address: Address): Promise<bigint> {
+/** The address's largest USDC balance on any one supported chain, in micro-USDC. */
+async function largestUsdcBalance(address: Address): Promise<bigint> {
   const balances = await Promise.all(
     supportedSourceChains().map((src) =>
       getSourceClient(src)
@@ -139,7 +142,7 @@ async function usdcAcrossChains(address: Address): Promise<bigint> {
         .catch(() => 0n),
     ),
   );
-  return balances.reduce((a, b) => a + b, 0n);
+  return balances.reduce((a, b) => (b > a ? b : a), 0n);
 }
 
 function startOfUtcDay(now = new Date()): Date {
@@ -190,8 +193,8 @@ export async function topUpForUpgrade(input: {
   );
   if (prior) return { funded: false, reason: "already_funded" };
 
-  // 5. Can pay one period, from USDC anywhere on the supported chains.
-  const usdc = await usdcAcrossChains(address);
+  // 5. Can pay one period from a single chain (any of them).
+  const usdc = await largestUsdcBalance(address);
   if (usdc < input.periodAmount) {
     return { funded: false, reason: "insufficient_usdc", detail: `${usdc} < ${input.periodAmount}` };
   }

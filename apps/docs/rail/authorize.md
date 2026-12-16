@@ -31,8 +31,9 @@ chain's gas token (ETH on Base, Arbitrum and Optimism; MON on Monad).
 **Sweep covers it when the payer has none.** Just before the setup prompt, if
 the payer's address holds no gas on that chain, Sweep sends exactly enough for
 the setup — a few cents at most. It does this once per address per chain, for a
-payer who proved their email and whose USDC, on any of the supported chains,
-covers at least one billing period. A payer who already holds gas there pays
+payer who proved their email and who holds at least one billing period of USDC
+on a single supported chain. It can be any of them, so a payer whose USDC is on
+Base still gets gas for the other chains they authorize. A payer who already holds gas there pays
 the few cents themselves, as before.
 
 Every charge after that is **gasless** for them.
