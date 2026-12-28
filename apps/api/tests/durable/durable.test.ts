@@ -1,0 +1,330 @@
+// Interrupt each money path at its worst moment and count what the chain did.
+// Run through run.sh, which supplies a disposable database and chain.
+
+import http from "node:http";
+import assert from "node:assert/strict";
+import { createTestClient, http as rpc, publicActions, walletActions, type Hex } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
+
+const db = new URL(process.env.DATABASE_URL ?? "");
+if (db.hostname !== "127.0.0.1") throw new Error("refusing to run against anything but a local database");
+
+// ─── A chain connection that can fail on request ─────────────────────────────
+// "lost": the node takes the transaction and the reply never arrives.
+// "blocked": the transaction never reaches the node.
+let fault: "none" | "lost" | "blocked" = "none";
+const proxy = http.createServer((req, res) => {
+  let body = "";
+  req.on("data", (c) => (body += c)).on("end", async () => {
+    const sending = body.includes("eth_sendRawTransaction");
+    if (sending && fault === "blocked") return void res.writeHead(502).end();
+    const r = await fetch(process.env.ANVIL_URL!, { method: "POST", headers: { "content-type": "application/json" }, body });
+    const text = await r.text();
+    if (sending && fault === "lost") return void res.writeHead(502).end();
+    res.writeHead(200, { "content-type": "application/json" }).end(text);
+  });
+});
+
+const KEYS = [
+  "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+  "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d",
+] as const;
+const relayer = privateKeyToAccount(KEYS[0]);
+const batcher = privateKeyToAccount(KEYS[1]); // used as a 7702 delegate
+const MANAGER = "0x00000000000000000000000000000000000d31e6" as const;
+const PAYER = "0x00000000000000000000000000000000000fa7e1" as const;
+const CREATOR = "0x1111111111111111111111111111111111111111";
+// Counts its calls in slot 0. "Redeemed" means "called" here.
+const COUNTER = "0x600160005401600055600160005260206000f3" as Hex;
+const REVERTS = "0x60006000fd" as Hex;
+const RICH = "0x640fffffffff60005260206000f3" as Hex; // every balance is plenty
+
+async function main() {
+  await new Promise<void>((r) => proxy.listen(0, "127.0.0.1", r));
+  const url = `http://127.0.0.1:${(proxy.address() as { port: number }).port}`;
+  Object.assign(process.env, {
+    DELEGATION_RPC_84532: url, RPC_URL_BASE: url, ARC_TESTNET_RPC_URL: url, SUPPORTED_SOURCE_CHAINS: "base",
+    PLATFORM_PRIVATE_KEY: KEYS[0], RENEWAL_DELEGATE_PRIVATE_KEY: KEYS[1], EXTERNAL_RELAYER_PRIVATE_KEY: KEYS[0],
+    PLATFORM_TREASURY_ADDRESS: "0x2222222222222222222222222222222222222222",
+    PLATFORM_FEE_BPS: "100", DIRECT_SETTLEMENT_ENABLED: "true", DELEGATE_7702_ENABLED: "true",
+    PLATFORM_API_SIGNING_SECRET: "test", JWT_SECRET: "test",
+  });
+
+  const { prisma } = await import("../../src/lib/prisma");
+  // A signer that is not ours means a real configuration leaked in. Stop.
+  const { getGasRelayerAccount, getSettlementAddress, knownDelegates } = await import("../../src/lib/chain/signers");
+  const ours = [relayer.address, batcher.address] as string[];
+  const held = [...knownDelegates(), getSettlementAddress(), ...(getGasRelayerAccount() ? [getGasRelayerAccount()!.address] : [])];
+  if (held.some((a) => !ours.includes(a))) throw new Error(`refusing to run: a key that is not a test key is loaded (${held.join(", ")})`);
+  const { getSourceChain } = await import("../../src/lib/gateway/chains");
+  const { executeCharge } = await import("../../src/billing/direct-charge");
+  const { runDelegatedRenewalsOnce, resumeRenewalsOnce } = await import("../../src/billing/delegated-renewal");
+  const { executeCrossChainActivation } = await import("../../src/lib/checkout/cctp-activate");
+  const { claimJobs, enqueue, finishJob, jobNetwork } = await import("../../src/lib/jobs/queue");
+  const { runJob } = await import("../../src/lib/jobs/worker");
+  const { RetryLater } = await import("../../src/lib/jobs/retry");
+  const { deliverDueWebhooks } = await import("../../src/lib/webhooks/delivery");
+  const { DELEGATOR_IMPL } = await import("../../src/lib/chain/delegate-7702");
+
+  const chain = createTestClient({ mode: "anvil", transport: rpc(process.env.ANVIL_URL!) }).extend(publicActions).extend(walletActions);
+  const usdc = getSourceChain("base").usdc;
+  await chain.setCode({ address: usdc, bytecode: RICH });
+  await chain.setCode({ address: MANAGER, bytecode: COUNTER });
+  await chain.setCode({ address: PAYER, bytecode: "0x00" });
+  await chain.setCode({ address: DELEGATOR_IMPL, bytecode: COUNTER });
+  const slot = async (address: Hex) => Number((await chain.getStorageAt({ address, slot: "0x0" })) ?? 0);
+
+  let n = 0;
+  const id = (p: string) => `${p}_${++n}`;
+  const merchant = await prisma.merchant.create({
+    data: {
+      merchantId: "m", email: "m@example.test", name: "M", webhookSecret: "s",
+      walletAddress: CREATOR, walletType: "external", addressVerifiedAt: new Date(),
+    },
+  });
+  // Two endpoints for the same events: the second used to be dropped silently.
+  for (const e of ["a", "b"]) {
+    await prisma.webhookEndpoint.create({
+      data: {
+        endpointId: `we_${e}`, merchantId: merchant.id, url: `https://${e}.example.test`, secret: "s", isTestMode: true,
+        events: ["charge.succeeded", "charge.failed", "subscription.renewed", "payment.succeeded", "subscription.created", "checkout.session.completed", "subscription.cancelled"],
+      },
+    });
+  }
+  const plan = await prisma.plan.create({ data: { planId: "p", merchantId: merchant.id, name: "P", amount: 5_000_000n, interval: "monthly" } });
+  const MONTH = 2_592_000;
+  const grant = (over: Record<string, unknown>) =>
+    prisma.renewalDelegation.create({
+      data: {
+        mandateId: id("g"), merchantId: merchant.id, walletAddress: PAYER, delegateAddress: relayer.address, chainId: 84532,
+        token: usdc, periodAmount: 10_000_000n, periodDuration: MONTH, expiry: new Date(Date.now() + 1e10),
+        delegationManager: MANAGER, context: "0x01", dependencies: [], ...over,
+      },
+    });
+  const newCharge = async () => {
+    const m = await prisma.mandate.create({
+      data: {
+        mandateId: id("mdt"), merchantId: merchant.id, externalRef: "u", maxAmount: 10_000_000n, periodDuration: MONTH, interval: "monthly",
+        expiresAt: new Date(Date.now() + 1e10), sessionToken: id("tok"), linkExpiresAt: new Date(Date.now() + 1e9), status: "active",
+        walletAddress: PAYER, chains: ["base"], authorizedAt: new Date(), isTestMode: true,
+      },
+    });
+    await grant({ sessionId: m.mandateId, mode: "external" });
+    return prisma.charge.create({
+      data: { chargeId: id("chg"), merchantId: merchant.id, mandateId: m.id, amount: 5_000_000n, status: "pending", isTestMode: true },
+    });
+  };
+  const charge = (cid: string) => prisma.charge.findUniqueOrThrow({ where: { id: cid } });
+  const events = (type: string, key: string) =>
+    prisma.webhookDelivery.count({ where: { eventType: type, payload: { path: ["data", key.split("=")[0]!], equals: key.split("=")[1]! } } });
+  const waiting = (e: unknown) => e instanceof RetryLater;
+
+  const tests: Array<[string, () => Promise<void>]> = [];
+  const test = (name: string, fn: () => Promise<void>) => tests.push([name, fn]);
+
+  // ─── Rail charges ──────────────────────────────────────────────────────────
+  test("a charge collects once and tells both endpoints", async () => {
+    const c = await newCharge(); const before = await slot(MANAGER);
+    await executeCharge(c.id); await executeCharge(c.id);
+    assert.equal((await charge(c.id)).status, "succeeded");
+    assert.equal(await slot(MANAGER), before + 1);
+    assert.equal(await events("charge.succeeded", `charge_id=${c.chargeId}`), 2);
+    assert.equal(await prisma.job.count({ where: { dedupeKey: `charge-receipt:${c.id}` } }), 1);
+  });
+  test("connection lost AFTER the node took it: resumed, not repeated, never 'failed'", async () => {
+    const c = await newCharge(); const before = await slot(MANAGER);
+    fault = "lost"; await assert.rejects(executeCharge(c.id), waiting);
+    assert.equal((await charge(c.id)).status, "pending");
+    fault = "none"; await executeCharge(c.id);
+    assert.equal((await charge(c.id)).status, "succeeded");
+    assert.equal(await slot(MANAGER), before + 1);
+  });
+  test("connection lost BEFORE the node took it: the same transaction is re-sent", async () => {
+    const c = await newCharge(); const before = await slot(MANAGER);
+    fault = "blocked"; await assert.rejects(executeCharge(c.id), waiting);
+    const sent = (await charge(c.id)).submittedTxHash;
+    fault = "none"; await assert.rejects(executeCharge(c.id), waiting); // re-sends
+    await executeCharge(c.id);
+    const done = await charge(c.id);
+    assert.equal(done.status, "succeeded"); assert.equal(done.txHash, sent);
+    assert.equal(await slot(MANAGER), before + 1);
+  });
+  test("three workers on one charge: one payment", async () => {
+    const c = await newCharge(); const before = await slot(MANAGER);
+    await Promise.allSettled([1, 2, 3].map(() => executeCharge(c.id)));
+    await executeCharge(c.id).catch(() => undefined);
+    assert.equal((await charge(c.id)).status, "succeeded");
+    assert.equal(await slot(MANAGER), before + 1);
+    assert.equal(await events("charge.succeeded", `charge_id=${c.chargeId}`), 2);
+  });
+  test("a revert is a failure, reported once", async () => {
+    const c = await newCharge();
+    await chain.setCode({ address: MANAGER, bytecode: REVERTS });
+    await executeCharge(c.id);
+    await chain.setCode({ address: MANAGER, bytecode: COUNTER });
+    assert.equal((await charge(c.id)).status, "failed");
+    assert.equal(await events("charge.failed", `charge_id=${c.chargeId}`), 2);
+  });
+  test("a transaction whose nonce was taken: waits, then starts over", async () => {
+    const c = await newCharge(); const before = await slot(MANAGER);
+    fault = "blocked"; await assert.rejects(executeCharge(c.id), waiting); fault = "none";
+    const nonce = await chain.getTransactionCount({ address: relayer.address });
+    await chain.impersonateAccount({ address: relayer.address });
+    await chain.sendUnsignedTransaction({ from: relayer.address, to: CREATOR, value: 1n, nonce });
+    await assert.rejects(executeCharge(c.id), waiting); // too soon to be sure
+    await prisma.charge.update({ where: { id: c.id }, data: { submittedAt: new Date(Date.now() - 20 * 60_000) } });
+    await executeCharge(c.id);
+    assert.equal((await charge(c.id)).status, "succeeded");
+    assert.equal(await slot(MANAGER), before + 1);
+  });
+
+  // ─── Renewals ──────────────────────────────────────────────────────────────
+  const newSub = async (delegate: string = relayer.address) => {
+    const s = await prisma.subscription.create({
+      data: {
+        subscriptionId: id("sub"), merchantId: merchant.id, planId: plan.id, externalRef: "u", walletAddress: PAYER, status: "active",
+        activationMethod: "cctp", currentPeriodStart: new Date(Date.now() - 3e9), currentPeriodEnd: new Date(Date.now() - 1000), isTestMode: true,
+      },
+    });
+    await grant({ subscriptionId: s.id, mode: "hosted", delegateAddress: delegate });
+    return s;
+  };
+  const later = new Date(Date.now() + 10 * 60_000);
+  const paid = (sid: string) => prisma.payment.count({ where: { subscriptionId: sid } });
+  test("a renewal interrupted mid-payment is finished, once", async () => {
+    const s = await newSub(); const before = await slot(MANAGER);
+    fault = "lost"; const [o] = await runDelegatedRenewalsOnce(); fault = "none";
+    assert.equal(o!.result, "unconfirmed"); assert.equal(await paid(s.id), 0);
+    await runDelegatedRenewalsOnce(); // must not take it again
+    assert.equal(await slot(MANAGER), before + 1);
+    await Promise.all([resumeRenewalsOnce(later), resumeRenewalsOnce(later)]);
+    await resumeRenewalsOnce(later);
+    assert.equal(await paid(s.id), 1); assert.equal(await slot(MANAGER), before + 1);
+    const now = await prisma.subscription.findUniqueOrThrow({ where: { id: s.id } });
+    assert.equal(now.currentPeriodEnd.getTime(), s.currentPeriodEnd.getTime() + MONTH * 1000);
+  });
+  test("a batch of renewals in one 7702 transaction, interrupted, settles each once", async () => {
+    const subs = [await newSub(batcher.address), await newSub(batcher.address), await newSub(batcher.address)];
+    const before = await slot(batcher.address);
+    fault = "lost"; const out = await runDelegatedRenewalsOnce(); fault = "none";
+    assert.deepEqual(out.map((o) => o.result), ["unconfirmed", "unconfirmed", "unconfirmed"]);
+    await resumeRenewalsOnce(later);
+    for (const s of subs) assert.equal(await paid(s.id), 1);
+    assert.equal(await slot(batcher.address), before + 1);
+  });
+  test("an abandoned claim is released; one from before this change is left alone", async () => {
+    const [a, b] = [await newSub(), await newSub()];
+    const old = new Date(Date.now() - 3 * 3600_000);
+    for (const [s, tracked] of [[a, true], [b, false]] as const) {
+      await prisma.renewalClaim.create({ data: { subscriptionId: s.id, periodKey: String(s.currentPeriodEnd.getTime()), tracked, createdAt: old } });
+    }
+    await resumeRenewalsOnce();
+    assert.equal(await prisma.renewalClaim.count({ where: { subscriptionId: a.id } }), 0);
+    assert.equal(await prisma.renewalClaim.count({ where: { subscriptionId: b.id } }), 1);
+    await prisma.subscription.deleteMany({ where: { id: { in: [a.id, b.id] } } });
+  });
+
+  // ─── First payment at checkout ─────────────────────────────────────────────
+  const customer = await prisma.customer.create({ data: { customerId: "c", merchantId: merchant.id, email: "c@example.test", emailVerifiedAt: new Date() } });
+  const newCheckout = async (sweeps: number, planId = plan.id) => {
+    const s = await prisma.checkoutSession.create({
+      data: { sessionId: id("cs"), merchantId: merchant.id, planId, externalRef: "u", successUrl: "https://x", cancelUrl: "https://x", sessionToken: id("tok"), expiresAt: new Date(Date.now() + 1e9), isTestMode: true },
+    });
+    await grant({ sessionId: s.sessionId, mode: "hosted" });
+    const rows = [];
+    for (let i = 0; i < sweeps; i++) {
+      rows.push(await prisma.sweep.create({ data: { sweepId: id("swp"), sessionId: s.id, walletAddress: PAYER, status: "depositing", totalAmount: 5_000_000n, priceAmount: 5_000_000n, subscriberEmail: customer.email, customerId: customer.id } }));
+    }
+    return { s, rows };
+  };
+  const clearSubs = async () => {
+    await prisma.payment.deleteMany({});
+    await prisma.subscription.deleteMany({});
+  };
+  test("a checkout interrupted after paying activates, and never says 'failed'", async () => {
+    await clearSubs();
+    const { s, rows } = await newCheckout(1); const before = await slot(MANAGER);
+    fault = "lost"; await assert.rejects(executeCrossChainActivation(rows[0]!.id), waiting); fault = "none";
+    assert.equal((await prisma.sweep.findUniqueOrThrow({ where: { id: rows[0]!.id } })).status, "depositing");
+    await Promise.allSettled([executeCrossChainActivation(rows[0]!.id), executeCrossChainActivation(rows[0]!.id)]);
+    await executeCrossChainActivation(rows[0]!.id);
+    assert.equal((await prisma.sweep.findUniqueOrThrow({ where: { id: rows[0]!.id } })).status, "complete");
+    assert.equal((await prisma.checkoutSession.findUniqueOrThrow({ where: { id: s.id } })).status, "complete");
+    assert.equal(await prisma.subscription.count(), 1); assert.equal(await prisma.payment.count({ where: { type: "initial" } }), 1);
+    assert.equal(await slot(MANAGER), before + 1);
+  });
+  test("two tabs paying for one checkout: one payment", async () => {
+    await clearSubs();
+    const { rows } = await newCheckout(2); const before = await slot(MANAGER);
+    await Promise.allSettled(rows.map((r) => executeCrossChainActivation(r.id)));
+    for (const r of rows) await executeCrossChainActivation(r.id).catch(() => undefined);
+    assert.equal(await slot(MANAGER), before + 1); assert.equal(await prisma.subscription.count(), 1);
+  });
+  test("a late 'retire the old plan' job does not cancel a newer plan", async () => {
+    await clearSubs();
+    const mk = async (at: number) => {
+      const s = await newSub();
+      return prisma.subscription.update({ where: { id: s.id }, data: { createdAt: new Date(at), customerId: customer.id, subscriberEmail: customer.email } });
+    };
+    const [first, second, third] = [await mk(1e12), await mk(2e12 - 9e11), await mk(1.2e12)];
+    const { retirePriorActiveSubscriptions } = await import("../../src/lib/subscriptions/revoke");
+    await retirePriorActiveSubscriptions({ merchantId: merchant.id, merchantPublicId: "m", customerDbId: customer.id, subscriberEmail: customer.email, exceptSubscriptionId: second.id });
+    const status = async (x: string) => (await prisma.subscription.findUniqueOrThrow({ where: { id: x } })).status;
+    assert.deepEqual([await status(first.id), await status(second.id), await status(third.id)], ["cancelled", "active", "active"]);
+    await clearSubs();
+  });
+
+  // ─── The queue ─────────────────────────────────────────────────────────────
+  test("jobs: once per key, none after a rollback, no two workers on one, dead workers' jobs return", async () => {
+    await prisma.job.deleteMany();
+    await enqueue(prisma, "email.charge_receipt", { chargeDbId: "x" }, "k0"); await enqueue(prisma, "email.charge_receipt", { chargeDbId: "x" }, "k0");
+    await prisma.$transaction(async (tx) => { await enqueue(tx, "email.charge_receipt", { chargeDbId: "x" }, "rolled-back"); throw new Error("no"); }).catch(() => undefined);
+    for (let i = 1; i < 20; i++) await enqueue(prisma, "email.charge_receipt", { chargeDbId: "x" }, `k${i}`);
+    await prisma.job.create({ data: { queue: "events", kind: "email.charge_receipt", payload: {}, dedupeKey: "other-network", network: jobNetwork() === "testnet" ? "mainnet" : "testnet" } });
+    const taken = (await Promise.all([1, 2, 3, 4].map(() => claimJobs("events", 10)))).flat();
+    assert.equal(taken.length, 20); assert.equal(new Set(taken.map((j) => j.id)).size, 20);
+    assert.equal((await claimJobs("events", 10)).length, 0);
+    await prisma.job.update({ where: { id: taken[0]!.id }, data: { lockedUntil: new Date(Date.now() - 1000) } });
+    const [back] = await claimJobs("events", 10);
+    assert.equal(back!.id, taken[0]!.id); await finishJob(back!.id);
+  });
+  test("jobs: waiting is not failing, and failing for good is recorded", async () => {
+    const c = await newCharge();
+    await enqueue(prisma, "charge.execute", { chargeDbId: c.id }, `charge:${c.id}`);
+    fault = "lost"; const [j] = await claimJobs("settlement", 5); await runJob(j!); fault = "none";
+    let row = await prisma.job.findUniqueOrThrow({ where: { id: j!.id } });
+    assert.deepEqual([row.status, row.attempts], ["queued", 0]);
+    await prisma.job.update({ where: { id: j!.id }, data: { runAt: new Date() } });
+    await runJob((await claimJobs("settlement", 5))[0]!);
+    row = await prisma.job.findUniqueOrThrow({ where: { id: j!.id } });
+    assert.equal(row.status, "done"); assert.equal((await charge(c.id)).status, "succeeded");
+    await prisma.job.create({ data: { queue: "settlement", kind: "nonsense", payload: {}, dedupeKey: "bad", network: "testnet", maxAttempts: 1 } });
+    await runJob((await claimJobs("settlement", 5))[0]!);
+    assert.equal((await prisma.job.findUniqueOrThrow({ where: { dedupeKey: "bad" } })).status, "dead");
+  });
+  test("webhooks: two workers never send the same delivery, and a failure is retried", async () => {
+    await prisma.webhookDelivery.updateMany({ data: { nextRetryAt: null } });
+    const e = await prisma.webhookEndpoint.findFirstOrThrow();
+    for (let i = 0; i < 6; i++) await prisma.webhookDelivery.create({ data: { eventId: id("evt"), endpointId: e.id, eventType: "t.x", payload: {}, nextRetryAt: new Date() } });
+    const started = (await Promise.all([deliverDueWebhooks(10), deliverDueWebhooks(10)])).flat();
+    assert.equal(started.length, 6); await Promise.all(started);
+    const rows = await prisma.webhookDelivery.findMany({ where: { eventType: "t.x" } });
+    assert.ok(rows.every((r) => r.status === "failed" && r.attempts === 1 && r.nextRetryAt! > new Date()));
+  });
+
+  let failed = 0;
+  const quiet = { ...console };
+  for (const [name, fn] of tests) {
+    const said: string[] = [];
+    for (const k of ["log", "warn", "error"] as const) console[k] = (...a: unknown[]) => void said.push(a.map(String).join(" ").slice(0, 400));
+    try {
+      await fn(); Object.assign(console, quiet); console.log(`PASS  ${name}`);
+    } catch (e) {
+      failed++; Object.assign(console, quiet); console.log(`FAIL  ${name}\n      ${String((e as Error).stack).slice(0, 500)}\n      ${said.slice(-3).join("\n      ")}`);
+    }
+    fault = "none";
+  }
+  console.log(`\n${tests.length - failed}/${tests.length} passed`);
+  process.exit(failed ? 1 : 0);
+}
+main().catch((e) => { console.error(e); process.exit(1); });

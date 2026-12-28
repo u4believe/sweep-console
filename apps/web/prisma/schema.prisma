@@ -371,6 +371,15 @@ model Sweep {
   // client — amounts and addresses can't be tampered with.
   permitPayload Json?
 
+  /// The settlement transaction, saved BEFORE it is broadcast (see
+  /// lib/chain/submission.ts). A restart checks or re-sends this exact
+  /// transaction instead of making a second one, which would collect twice.
+  submittedTxHash  String?
+  submittedRawTx   String?
+  submittedChainId Int?
+  submittedGrantId String?
+  submittedAt      DateTime?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -494,6 +503,23 @@ model RenewalClaim {
   subscriptionId String
   subscription   Subscription @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
   periodKey      String
+  /// True for claims made since submissions are recorded. Only for these does
+  /// "no submittedTxHash" prove nothing was broadcast, so only these may be
+  /// released automatically.
+  tracked        Boolean      @default(false)
+  amount         BigInt?
+
+  /// The settlement transaction, saved BEFORE it is broadcast (see
+  /// lib/chain/submission.ts). A restart checks or re-sends this exact
+  /// transaction instead of making a second one, which would collect twice.
+  submittedTxHash  String?
+  submittedRawTx   String?
+  submittedChainId Int?
+  submittedGrantId String?
+  submittedAt      DateTime?
+  /// This renewal's own operation inside a shared transaction. Null when the
+  /// whole transaction is one settlement.
+  submittedOpHash  String?
   createdAt      DateTime     @default(now())
 
   @@unique([subscriptionId, periodKey])
@@ -791,7 +817,10 @@ model WebhookEndpoint {
 
 model WebhookDelivery {
   id         String          @id @default(cuid())
-  eventId    String          @unique // "evt_a1b2c3d4"
+  /// "evt_a1b2c3d4". NOT unique: one event goes to every endpoint subscribed to
+  /// it, one row each. It was unique, and a merchant's second endpoint was
+  /// refused by the database and silently never told.
+  eventId    String
   endpointId String
   endpoint   WebhookEndpoint @relation(fields: [endpointId], references: [id], onDelete: Cascade)
 
@@ -806,7 +835,8 @@ model WebhookDelivery {
 
   createdAt DateTime @default(now())
 
-  @@index([status, nextRetryAt]) // webhook retry queue
+  @@index([status, nextRetryAt]) // webhook delivery queue
+  @@index([eventId])
   @@map("webhook_deliveries")
 }
 
@@ -976,6 +1006,15 @@ model Charge {
   txHash        String?
   blockNumber   BigInt?
   failureReason String?
+
+  /// The settlement transaction, saved BEFORE it is broadcast (see
+  /// lib/chain/submission.ts). A restart checks or re-sends this exact
+  /// transaction instead of making a second one, which would collect twice.
+  submittedTxHash  String?
+  submittedRawTx   String?
+  submittedChainId Int?
+  submittedGrantId String?
+  submittedAt      DateTime?
 
   createdAt DateTime  @default(now())
   settledAt DateTime?
@@ -1270,4 +1309,36 @@ model GasTopUp {
   @@unique([address, chainId])
   @@index([createdAt])
   @@index([merchantId, createdAt])
+}
+
+/// Work that must survive a restart (see apps/api/src/lib/jobs). Written in the
+/// same transaction as the change that calls for it, so neither can exist
+/// without the other, and claimed with SKIP LOCKED so any number of processes
+/// can share it.
+model Job {
+  id          String    @id @default(cuid())
+  /// "settlement" (moves money, needs the signing keys) | "events"
+  queue       String
+  kind        String
+  payload     Json
+  /// "mainnet" | "testnet". A process only takes work for its own network, so
+  /// a laptop pointed at a live database cannot pick up live charges.
+  network     String
+  /// One job per thing to be done: a second enqueue is a no-op.
+  dedupeKey   String    @unique
+  /// "queued" | "running" | "done" | "dead"
+  status      String    @default("queued")
+  attempts    Int       @default(0)
+  maxAttempts Int       @default(20)
+  runAt       DateTime  @default(now())
+  /// A running job whose lease has passed belonged to a process that died.
+  lockedUntil DateTime?
+  lockedBy    String?
+  lastError   String?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  finishedAt  DateTime?
+
+  @@index([queue, network, status, runAt])
+  @@map("jobs")
 }

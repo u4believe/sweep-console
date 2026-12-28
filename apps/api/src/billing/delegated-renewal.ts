@@ -21,11 +21,12 @@ import { platformFeeBps } from "../lib/platform-fee";
 import type { Prisma, BridgeTransfer } from "@prisma/client";
 import { prisma } from "../lib/prisma";
 import { selectPaymentChain } from "../lib/gateway/selector";
-import { chainKeyForId, getSourceChain } from "../lib/gateway/chains";
+import { chainKeyForId, getSourceChain, isMainnet } from "../lib/gateway/chains";
 import { assertAccountDeployed,
   decodePeriodTransferTerms,
   mandateCovers,
   periodicTransferExecution,
+  rpcUrlForChain,
 } from "../lib/chain/delegation";
 import { ownerOfDelegateMsca, redeemBatchViaSelfBundler } from "../lib/chain/delegate-msca";
 import { ownerFor7702Delegate, redeemBatchVia7702 } from "../lib/chain/delegate-7702";
@@ -33,11 +34,12 @@ import { treasuryPayee, redeemableFee } from "../lib/chain/direct-settlement";
 import { splitTransferExecution, redeemSplitTransfer } from "../lib/chain/delegation";
 import { periodConsumed } from "../lib/rail";
 import { payFeeToTreasury } from "../lib/chain/fee-payout";
-import { claimPeriod, releaseClaim, periodKeyFor } from "./claims";
+import { claimPeriod, recordOnClaims, releaseClaim, periodKeyFor } from "./claims";
 import { getUsdcAddress } from "../lib/chain/contract";
 import { fireWebhook } from "../lib/webhooks/delivery";
-import { sendPaymentReceipt } from "../lib/email/receipt";
 import { ids } from "../lib/ids";
+import { enqueue, wakeJobs } from "../lib/jobs/queue";
+import { resolveSubmission, SubmissionUnconfirmedError } from "../lib/chain/submission";
 import { getSettlementAddress } from "../lib/chain/signers";
 import { walletFor } from "../lib/merchant-wallet";
 
@@ -67,20 +69,24 @@ async function recordRenewalSettled(
   periodDurationSec: number,
 ): Promise<void> {
   const newPeriodEnd = new Date(sub.currentPeriodEnd.getTime() + periodDurationSec * 1000);
-  const [, renewalPayment] = await prisma.$transaction([
-    prisma.subscription.update({
-      where: { id: sub.id },
+  await prisma.$transaction(async (tx) => {
+    // Only from the period this payment is for. A resumed renewal and the pass
+    // that started it can both arrive here, and the second must change nothing.
+    const { count } = await tx.subscription.updateMany({
+      where: { id: sub.id, currentPeriodEnd: sub.currentPeriodEnd },
       data: {
         currentPeriodStart: sub.currentPeriodEnd,
         currentPeriodEnd: newPeriodEnd,
         // A subscription that fell behind and then paid is current again. Leaving
         // it past_due would keep dunning a paid-up subscriber and march it toward
         // the max-retry cancel on a counter that should have been cleared.
-        status: "active",
-        retryCount: 0,
+        // Cancelled while the payment was on its way: the money did move, so it
+        // is recorded, but that does not bring the subscription back.
+        ...(sub.status === "cancelled" ? {} : { status: "active", retryCount: 0 }),
       },
-    }),
-    prisma.payment.create({
+    });
+    if (count === 0) return;
+    const renewalPayment = await tx.payment.create({
       data: {
         paymentId: ids.payment(),
         merchantId: sub.merchantId,
@@ -94,36 +100,36 @@ async function recordRenewalSettled(
         ...(settlementBlock !== undefined ? { blockNumber: settlementBlock } : {}),
         chain: "arc",
       },
-    }),
-    prisma.renewalDelegation.update({
+    });
+    await tx.renewalDelegation.update({
       where: { id: mandateId },
       data: { lastRedeemedAt: new Date(), lastRedeemTx: settlementTxHash },
-    }),
-  ]);
+    });
+    await enqueue(tx, "email.payment_receipt", { paymentDbId: renewalPayment.id }, `payment-receipt:${renewalPayment.id}`);
 
-  void sendPaymentReceipt(renewalPayment.id);
-
-  await fireWebhook(sub.merchantId, sub.externalRef, sub.merchant.merchantId, "subscription.renewed", {
-    subscription_id: sub.subscriptionId,
-    plan_id: sub.plan.planId,
-    amount: Number(grossAmount),
-    currency: sub.plan.currency,
-    tx_hash: settlementTxHash,
-    chain: "arc",
-    source_chain: sourceChain,
-    current_period_end: newPeriodEnd.toISOString(),
-  },
+    await fireWebhook(sub.merchantId, sub.externalRef, sub.merchant.merchantId, "subscription.renewed", {
+      subscription_id: sub.subscriptionId,
+      plan_id: sub.plan.planId,
+      amount: Number(grossAmount),
+      currency: sub.plan.currency,
+      tx_hash: settlementTxHash,
+      chain: "arc",
+      source_chain: sourceChain,
+      current_period_end: newPeriodEnd.toISOString(),
+    },
       // The subscription's mode — a test subscription's events are test events.
-      sub.isTestMode);
-  await fireWebhook(sub.merchantId, sub.externalRef, sub.merchant.merchantId, "payment.succeeded", {
-    subscription_id: sub.subscriptionId,
-    amount: Number(grossAmount),
-    currency: sub.plan.currency,
-    tx_hash: settlementTxHash,
-    type: "renewal",
-  },
+      sub.isTestMode, tx);
+    await fireWebhook(sub.merchantId, sub.externalRef, sub.merchant.merchantId, "payment.succeeded", {
+      subscription_id: sub.subscriptionId,
+      amount: Number(grossAmount),
+      currency: sub.plan.currency,
+      tx_hash: settlementTxHash,
+      type: "renewal",
+    },
       // The subscription's mode — a test subscription's events are test events.
-      sub.isTestMode);
+      sub.isTestMode, tx);
+  });
+  wakeJobs();
 }
 
 /// Per-subscription outcome of a renewal pass — surfaced by the dev integration
@@ -198,7 +204,8 @@ export type RenewalOutcome = {
   subscriptionId: string;
   result:
     | "settled"
-    | "bridge_pending"
+    // the payment was sent and is not confirmed yet; resumeRenewalsOnce finishes it
+    | "unconfirmed"
     | "insufficient_funds"
     | "skipped"
     // redeem amount > the cap baked into the signed mandate (a mis-granted
@@ -402,7 +409,7 @@ async function prepareRenewal(
     // Claim this period before moving any funds — exactly one path/chain charges
     // a due period. If the Arc allowance pass (or a concurrent run) already owns
     // it, skip rather than charge from a second granted chain.
-    if (!(await claimPeriod(sub.id, periodKey))) {
+    if (!(await claimPeriod(sub.id, periodKey, amount))) {
       outcomes.push({
         subscriptionId: sub.subscriptionId,
         result: "skipped",
@@ -421,6 +428,95 @@ async function prepareRenewal(
     outcomes.push(outcomeForRedeemError(sub, e instanceof Error ? e.message : String(e)));
     return null;
   }
+}
+
+const claimOf = (p: PreparedRenewal) => ({
+  subscriptionId: p.sub.id,
+  periodKey: p.periodKey,
+  grantId: p.chosenMandate.id,
+});
+
+/// A payment that was sent and not confirmed keeps its claim. Releasing it would
+/// let the next pass take the same period again.
+function keepUnconfirmed(e: unknown, items: PreparedRenewal[], outcomes: RenewalOutcome[]): boolean {
+  if (!(e instanceof SubmissionUnconfirmedError)) return false;
+  console.warn(`[billing/tier2] ${e.message}`);
+  for (const p of items) {
+    outcomes.push({
+      subscriptionId: p.sub.subscriptionId, result: "unconfirmed", chain: p.chosenKey, txHash: e.txHash, detail: e.message,
+    });
+  }
+  return true;
+}
+
+/// How long a claim may exist with nothing sent before it is taken for abandoned.
+/// Comfortably longer than a pass spends between claiming and sending.
+const ABANDONED_CLAIM_MS = 2 * 60 * 60_000;
+
+/**
+ * Finish renewals that were interrupted, or whose confirmation never came.
+ *
+ * A claim whose period has not advanced is one of three things: paid for by a
+ * transaction on record, waiting on one, or abandoned before anything was sent.
+ * Each used to look the same, "already charged", so the subscription was skipped
+ * every night: never billed again, or billed and never recorded.
+ */
+export async function resumeRenewalsOnce(now = new Date()): Promise<{ settled: number; released: number; waiting: number }> {
+  const tally = { settled: 0, released: 0, waiting: 0 };
+  const claims = await prisma.renewalClaim.findMany({
+    where: {
+      // Older claims cannot say whether anything was sent, so no automatic
+      // decision about them is safe.
+      tracked: true,
+      subscription: { currentPeriodEnd: { lte: now }, isTestMode: !isMainnet() },
+      OR: [
+        // Leaves a pass that is still running a few minutes to finish itself.
+        { submittedAt: { lt: new Date(now.getTime() - 5 * 60_000) } },
+        { submittedTxHash: null, createdAt: { lt: new Date(now.getTime() - ABANDONED_CLAIM_MS) } },
+      ],
+    },
+    include: { subscription: { include: { merchant: true, plan: true } } },
+  });
+
+  for (const claim of claims) {
+    const sub = claim.subscription;
+    if (claim.periodKey !== periodKeyFor(sub)) continue; // that period is done
+    try {
+      if (!claim.submittedTxHash) {
+        const { count } = await prisma.renewalClaim.deleteMany({ where: { id: claim.id, submittedTxHash: null } });
+        tally.released += count;
+        if (count) console.warn(`[billing/resume] ${sub.subscriptionId}: nothing was sent, the period is due again`);
+        continue;
+      }
+      const grant = await prisma.renewalDelegation.findUniqueOrThrow({ where: { id: claim.submittedGrantId! } });
+      const outcome = await resolveSubmission({
+        txHash: claim.submittedTxHash as Hex,
+        rawTx: claim.submittedRawTx as Hex,
+        rpcUrl: rpcUrlForChain(claim.submittedChainId!),
+        submittedAt: claim.submittedAt!,
+        opHash: claim.submittedOpHash as Hex | null,
+        now,
+      });
+      if (outcome.state === "succeeded") {
+        await recordRenewalSettled(
+          sub, grant.id, claim.amount ?? sub.amount ?? sub.plan.amount, claim.submittedTxHash as Hex,
+          outcome.receipt.blockNumber, chainKeyForId(claim.submittedChainId!) ?? String(claim.submittedChainId), grant.periodDuration,
+        );
+        tally.settled++;
+        console.log(`[billing/resume] ${sub.subscriptionId} settled by ${claim.submittedTxHash}`);
+      } else if (outcome.state === "pending") {
+        tally.waiting++;
+      } else {
+        await prisma.renewalClaim.deleteMany({ where: { id: claim.id, submittedTxHash: claim.submittedTxHash } });
+        tally.released++;
+        console.warn(`[billing/resume] ${sub.subscriptionId}: ${claim.submittedTxHash} ${outcome.state}, the period is due again`);
+      }
+    } catch (e) {
+      tally.waiting++;
+      console.error(`[billing/resume] ${sub.subscriptionId} could not be resolved, will try again:`, e);
+    }
+  }
+  return tally;
 }
 
 /**
@@ -467,6 +563,7 @@ async function redeemPrepared(prepared: PreparedRenewal[], outcomes: RenewalOutc
       const source = getSourceChain(first.chosenKey);
       try {
         const out = await redeemBatchVia7702({
+          record: (s) => recordOnClaims(items.map(claimOf), s),
           chainId,
           owner: eoa7702,
           items: items.map((p) => ({
@@ -493,6 +590,7 @@ async function redeemPrepared(prepared: PreparedRenewal[], outcomes: RenewalOutc
           });
         }
       } catch (e) {
+        if (keepUnconfirmed(e, items, outcomes)) continue;
         const detail = e instanceof Error ? e.message : String(e);
         for (const p of items) {
           await releaseClaim(p.sub.id, p.periodKey).catch(() => {});
@@ -506,6 +604,7 @@ async function redeemPrepared(prepared: PreparedRenewal[], outcomes: RenewalOutc
       const source = getSourceChain(first.chosenKey);
       try {
         const out = await redeemBatchViaSelfBundler({
+          record: (s) => recordOnClaims(items.map(claimOf), s),
           chainId,
           delegate,
           owner: held.owner,
@@ -539,6 +638,7 @@ async function redeemPrepared(prepared: PreparedRenewal[], outcomes: RenewalOutc
           });
         }
       } catch (e) {
+        if (keepUnconfirmed(e, items, outcomes)) continue;
         // The whole transaction failed, so nothing was pulled for anyone in it.
         const detail = e instanceof Error ? e.message : String(e);
         for (const p of items) {
@@ -558,6 +658,7 @@ async function redeemPrepared(prepared: PreparedRenewal[], outcomes: RenewalOutc
         // Fee and remainder in ONE redeemDelegations — see
         // redeemSplitTransfer. Nothing reaches the relayer that submits it.
         const settled = await redeemSplitTransfer({
+          record: (s) => recordOnClaims([claimOf(p)], s),
           chainId: p.chosenMandate.chainId,
           delegationManager: p.chosenMandate.delegationManager as Address,
           context: p.chosenMandate.context as Hex,
@@ -571,6 +672,7 @@ async function redeemPrepared(prepared: PreparedRenewal[], outcomes: RenewalOutc
         p.settlementTx = settled.txHash as Hex;
         p.redeemed = true;
       } catch (e) {
+        if (keepUnconfirmed(e, [p], outcomes)) continue;
         await releaseClaim(p.sub.id, p.periodKey).catch(() => {});
         outcomes.push(outcomeForRedeemError(p.sub, e instanceof Error ? e.message : String(e)));
       }
@@ -621,15 +723,8 @@ async function finishSourceRenewal(p: PreparedRenewal, outcomes: RenewalOutcome[
     });
     return;
   } catch (e) {
-    /**
-     * A failure here is final, where it used to be resumable.
-     *
-     * "The funds are pulled, the claim stays, the next pass resumes" was true
-     * of a bridge: the subscriber's USDC left their wallet and the mint was
-     * still owed, so re-running was the only way to finish. redeemSplitTransfer
-     * has no such state — one redeemDelegations moves both transfers or
-     * reverts and moves neither — so nothing is in flight to resume.
-     */
+    // The money moved and only the recording failed. The claim stays and holds
+    // the transaction, so resumeRenewalsOnce records it.
     const detail = e instanceof Error ? e.message : String(e);
     console.error(`[billing/tier2] renewal failed after the pull for ${p.sub.subscriptionId}:`, detail);
     outcomes.push({ subscriptionId: p.sub.subscriptionId, result: "error", chain: p.chosenKey, detail });

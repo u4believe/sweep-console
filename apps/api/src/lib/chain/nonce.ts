@@ -80,6 +80,20 @@ export async function releaseNonce(
 }
 
 /**
+ * A transaction that was signed and recorded, and whose outcome is not known.
+ *
+ * NOT a failure. The payment may be mined already or about to be, so a caller
+ * must neither report it failed nor send another: it resolves the recorded
+ * transaction instead (see submission.ts).
+ */
+export class SubmissionUnconfirmedError extends Error {
+  constructor(public readonly txHash: string, detail: string) {
+    super(`transaction ${txHash} was submitted but is not confirmed yet: ${detail}`);
+    this.name = "SubmissionUnconfirmedError";
+  }
+}
+
+/**
  * Might this failure have left a transaction in the mempool?
  *
  * The asymmetry matters. Releasing a nonce that WAS broadcast hands the same nonce
@@ -100,7 +114,8 @@ export async function releaseNonce(
  * ahead of the chain with an empty mempool. Recovery is scripts/nonce-reanchor.ts,
  * which re-anchors only when latest == pending proves nothing is in flight.
  */
-function mayHaveBroadcast(e: unknown): boolean {
+export function mayHaveBroadcast(e: unknown): boolean {
+  if (e instanceof SubmissionUnconfirmedError) return true;
   const msg = e instanceof Error ? e.message : String(e);
   return /timeout|timed out|etimedout|socket hang up|econnreset|network|fetch failed|already known|nonce too low|replacement transaction/i.test(
     msg

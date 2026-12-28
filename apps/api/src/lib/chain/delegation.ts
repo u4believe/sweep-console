@@ -30,7 +30,7 @@ import {
 } from "viem";
 import { accountForDelegate, getRelayerAccount, getRelayerAddress, getSettlementAddress } from "./signers";
 import { delegateAddressForNewGrant, ownerOfDelegateMsca, redeemViaSelfBundler } from "./delegate-msca";
-import { withNonce } from "./nonce";
+import { awaitReceipt, submitTransaction, type RecordSubmission } from "./submission";
 import { chainKeyForId, getSourceChain } from "../gateway/chains";
 
 const ZERO_BYTES32 = "0x0000000000000000000000000000000000000000000000000000000000000000" as Hex;
@@ -279,7 +279,8 @@ async function redeemCalls(
   delegationManager: Address,
   context: Hex,
   calls: { target: Address; value: bigint; callData: Hex }[],
-  delegate?: Address
+  delegate?: Address,
+  record?: RecordSubmission
 ): Promise<RedeemResult> {
   if (calls.length === 0) throw new Error("redeemCalls called with no calls");
   const executionCallDatas = calls.map(packCall);
@@ -310,6 +311,7 @@ async function redeemCalls(
         })),
         delegate,
         owner: held.owner,
+        record,
       });
       return { txHash, blockNumber };
     }
@@ -319,7 +321,7 @@ async function redeemCalls(
   // Simulate first so a revert surfaces its actual reason (and raw bytes) — the
   // most common cause is the subscriber's smart account not being deployed on this
   // source chain (empty revert). selectPaymentChain should already exclude those.
-  const sim = await publicClient
+  await publicClient
     .simulateContract({
       address: delegationManager,
       abi: DELEGATION_MANAGER_ABI,
@@ -346,10 +348,22 @@ async function redeemCalls(
       }),
     600_000n
   );
-  const txHash = await withNonce(account.address, chainId, publicClient, (nonce) =>
-    walletClient.writeContract({ ...sim.request, gas, nonce })
-  );
-  const receipt = await publicClient.waitForTransactionReceipt({ hash: txHash });
+  const txHash = await submitTransaction({
+    publicClient,
+    walletClient,
+    chainId,
+    record,
+    request: {
+      to: delegationManager,
+      data: encodeFunctionData({
+        abi: DELEGATION_MANAGER_ABI,
+        functionName: "redeemDelegations",
+        args: [contexts, modes, executionCallDatas],
+      }),
+      gas,
+    },
+  });
+  const receipt = await awaitReceipt(publicClient, txHash, !!record);
   if (receipt.status !== "success") {
     throw new Error(`redeemDelegations reverted: ${txHash}`);
   }
@@ -442,6 +456,8 @@ export interface SplitTransferInput extends Omit<PeriodicTransferInput, "recipie
   periodAmount: bigint;
   /** The platform's cut of `periodAmount`. Zero is allowed and skips its call. */
   fee: bigint;
+  /** Saves the signed transaction before it is sent. See chain/submission.ts. */
+  record?: RecordSubmission;
 }
 
 /**
@@ -475,7 +491,7 @@ export async function redeemSplitTransfer(input: SplitTransferInput): Promise<Re
     ...(input.fee > 0n ? [transferCall(input.token, input.treasury, input.fee)] : []),
     transferCall(input.token, input.creator, creatorShare),
   ];
-  return redeemCalls(input.chainId, input.delegationManager, input.context, calls, input.delegate);
+  return redeemCalls(input.chainId, input.delegationManager, input.context, calls, input.delegate, input.record);
 }
 
 /// Diagnostic: SIMULATE the periodic transfer redeem — confirms the granted 7715

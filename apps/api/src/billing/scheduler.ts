@@ -1,6 +1,6 @@
 import cron from "node-cron";
-import { transitionTrials, retryWebhooks } from "./engine";
-import { runDelegatedRenewalsOnce } from "./delegated-renewal";
+import { transitionTrials } from "./engine";
+import { resumeRenewalsOnce, runDelegatedRenewalsOnce } from "./delegated-renewal";
 import { reconcileMandatesOnce } from "./reconcile-mandates";
 import { runMandateExpiryOnce } from "./mandate-expiry";
 import { revokeOrphanGrantsOnce } from "../lib/subscriptions/orphan-grants";
@@ -66,6 +66,9 @@ export function startBillingEngine(): void {
       // charge it.
       await runMandateExpiryOnce().catch((e) => console.error("[cron] mandateExpiry error:", e));
 
+      // Settle what an earlier pass left unfinished before asking what is due.
+      await resumeRenewalsOnce().catch((e) => console.error("[cron] resumeRenewals error:", e));
+
       // One pass, not two: every due subscription is collected by redeeming a
       // delegation on a granted source chain and bridging it to Arc. A
       // subscription that fails stays due and past_due, so the next run of this
@@ -89,7 +92,9 @@ export function startBillingEngine(): void {
   });
 
   cron.schedule("*/10 * * * *", async () => {
-    await retryWebhooks().catch((e) => console.error("[cron] retryWebhooks error:", e));
+    // Webhook retries used to run here. They are the events queue's now
+    // (lib/jobs/worker.ts), which any number of processes can share.
+    await resumeRenewalsOnce().catch((e) => console.error("[cron] resumeRenewals error:", e));
   });
 
   /**

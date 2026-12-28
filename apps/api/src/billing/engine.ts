@@ -2,9 +2,6 @@ import { addDays, addSeconds } from "date-fns";
 import { prisma } from "../lib/prisma";
 import { fireWebhook } from "../lib/webhooks/delivery";
 import { sendPaymentReceipt } from "../lib/email/receipt";
-import { signWebhook } from "../lib/webhooks/sign";
-import { getNextRetryAt } from "../lib/webhooks/delivery";
-import { assertDeliverableUrl } from "../lib/webhooks/url-guard";
 import { ids } from "../lib/ids";
 import { claimPeriod, releaseClaim, periodKeyFor } from "./claims";
 
@@ -47,50 +44,4 @@ export async function transitionTrials() {
 
 // ─── Webhook retry queue ──────────────────────────────────────────────────────
 
-export async function retryWebhooks() {
-  const now = new Date();
-  const pending = await prisma.webhookDelivery.findMany({
-    where: { status: "failed", attempts: { lt: 5 }, nextRetryAt: { lte: now } },
-    include: { endpoint: true },
-    take: 100,
-  });
 
-  for (const delivery of pending) {
-    const body = JSON.stringify(delivery.payload);
-    const signature = signWebhook(body, delivery.endpoint.secret);
-
-    try {
-      // The retry queue dials the same URL the first delivery did, hours or
-      // days later — which is exactly the window a DNS rebind needs. Re-check.
-      await assertDeliverableUrl(delivery.endpoint.url);
-
-      const fetchRes = await fetch(delivery.endpoint.url, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Sweep-Signature": signature,
-          "X-Sweep-Event": delivery.eventType,
-          "X-Sweep-Event-Id": delivery.eventId,
-        },
-        body,
-        signal: AbortSignal.timeout(10_000),
-      });
-
-      await prisma.webhookDelivery.update({
-        where: { id: delivery.id },
-        data: {
-          status: fetchRes.ok ? "delivered" : "failed",
-          attempts: { increment: 1 },
-          lastAttemptAt: now,
-          responseStatus: fetchRes.status,
-          nextRetryAt: fetchRes.ok ? null : getNextRetryAt(delivery.attempts + 1),
-        },
-      });
-    } catch {
-      await prisma.webhookDelivery.update({
-        where: { id: delivery.id },
-        data: { attempts: { increment: 1 }, lastAttemptAt: now, nextRetryAt: getNextRetryAt(delivery.attempts + 1) },
-      });
-    }
-  }
-}

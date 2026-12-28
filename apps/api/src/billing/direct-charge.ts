@@ -1,23 +1,14 @@
 // Executing one charge against a mandate — the external rail's money path.
 //
-// It reuses the renewal path's machinery wholesale and introduces no new chain
-// code: selectPaymentChain to find a funded chain, decodePeriodTransferTerms for
-// the cap, redeemPeriodicTransfer to pull, BridgeTransfer for resumability, and
-// advanceBridge to burn/attest/mint. What differs is only what "settled" means.
+// It reuses the renewal path's machinery: selectPaymentChain to find a funded
+// chain, decodePeriodTransferTerms for the cap, redeemSplitTransfer to pay the
+// merchant and the platform's fee out of the payer's wallet in one transaction.
+// That takes seconds to minutes, which is why POST /v1/charges answers 202 and
+// settles by webhook.
 //
-// Every charge is cross-chain. Arc cannot back a mandate — recurring authority
-// there is an ERC-2612 permit to the SubscriptionManager, not a wallet permission
-// this rail can redeem — so there is no synchronous case and no fast path. That
-// is why POST /v1/charges answers 202 and settles by webhook.
-//
-// The fee is taken exactly as renewals take it: pull the full amount, bridge only
-// the merchant's share, and leave the platform's cut in the relayer's source-chain
-// balance. Retaining it first means a later failure cannot cost the platform its
-// fee — and it means revenue accrues off-Arc and needs sweeping.
-//
-// ORDER MATTERS HERE. Funds move at redeemPeriodicTransfer, and from that instant
-// the BridgeTransfer owns the period: failures resume, they never re-pull. The row
-// is therefore written BEFORE the burn, exactly as the renewal path does it.
+// ORDER MATTERS HERE. The signed transaction is saved on the charge BEFORE it is
+// sent, so an interrupted charge resumes that transaction and never sends a
+// second one. See lib/chain/submission.ts.
 //
 // Settling notifies BOTH sides: charge.succeeded to the developer, and a receipt
 // to the payer. A rail charge is a standing debit the payer never sees coming, so
@@ -32,19 +23,18 @@ import { selectPaymentChain } from "../lib/gateway/selector";
 import { chainKeyForId, getSourceChain } from "../lib/gateway/chains";
 import {
   assertAccountDeployed,
-  redeemPeriodicTransfer,
   redeemSplitTransfer,
   decodePeriodTransferTerms,
   isDelegationDisabled,
+  rpcUrlForChain,
 } from "../lib/chain/delegation";
-import { getRelayerAddress } from "../lib/chain/signers";
-import { settlementTargetFor } from "../lib/chain/settlement-target";
+import { resolveSubmission, SubmissionUnconfirmedError } from "../lib/chain/submission";
 import { mandateGrantsWhere, periodConsumed, mandatePeriodStart, periodCommitted } from "../lib/rail";
-import { payFeeToTreasury } from "../lib/chain/fee-payout";
+import { enqueue, wakeJobs } from "../lib/jobs/queue";
+import { RetryLater } from "../lib/jobs/retry";
 import { fireWebhook } from "../lib/webhooks/delivery";
-import { sendRailChargeReceipt } from "../lib/email/rail-receipt";
 import { chargeFailureReason } from "./charge-failure";
-import { directSettlementEnabled, redeemableFee, settlementPayees, treasuryPayee } from "../lib/chain/direct-settlement";
+import { redeemableFee, settlementPayees, treasuryPayee } from "../lib/chain/direct-settlement";
 
 
 /// Why a charge could not be attempted. These map onto the documented API codes,
@@ -74,6 +64,8 @@ async function loadCharge(chargeDbId: string) {
     select: {
       id: true, chargeId: true, amount: true, status: true, merchantId: true,
       externalRef: true, isTestMode: true, description: true,
+      submittedTxHash: true, submittedRawTx: true, submittedChainId: true,
+      submittedGrantId: true, submittedAt: true,
       merchant: { select: { merchantId: true, ...WALLET_SELECT } },
       mandate: {
         select: {
@@ -258,92 +250,127 @@ export async function planCharge(c: ChargeContext) {
   return { grant, chainKey: chosenKey, payout: walletFor(c.merchant, c.isTestMode).address as Address };
 }
 
-/// Record settlement: the charge succeeded, and the bridge row that carried it is
-/// minted — in one transaction, so a crash cannot leave a minted bridge with a
-/// pending charge in front of it.
+/// Record settlement, once. The status, the grant's spent period, the merchant's
+/// event and the payer's receipt commit together, so there is no moment at which
+/// a restart could leave a paid charge that nobody is told about.
 async function recordChargeSettled(
   c: ChargeContext,
   chainKey: string,
-  // Nullable: Circle's auto-relayer may have delivered the mint before us, and an
-  // RPC that will not serve logs leaves the arrival certain but unnamed. A charge
-  // whose funds reached the merchant is succeeded either way — the alternative is
-  // reporting an arrived payment as pending forever.
-  mintTxHash: Hex | null,
-  /**
-   * Null under direct settlement: there is no bridge, because the funds never
-   * left the chain the payer paid on. The settlement tx is the charge's tx.
-   */
-  bridgeId: string | null
+  txHash: Hex,
+  blockNumber: bigint,
+  grantId: string | null
 ) {
-  await prisma.$transaction([
-    prisma.charge.update({
-      where: { id: c.id },
-      data: { status: "succeeded", txHash: mintTxHash, chain: chainKey, settledAt: new Date() },
-    }),
-    // No bridge row to close under direct settlement: nothing was bridged.
-    ...(bridgeId
-      ? [
-          prisma.bridgeTransfer.update({
-            where: { id: bridgeId },
-            data: { status: "minted", mintTxHash, mintedAt: new Date() },
-          }),
-        ]
-      : []),
-  ]);
+  await prisma.$transaction(async (tx) => {
+    const { count } = await tx.charge.updateMany({
+      where: { id: c.id, status: "pending" },
+      data: { status: "succeeded", txHash, blockNumber, chain: chainKey, settledAt: new Date() },
+    });
+    if (count === 0) return; // another run got here first and told everyone
 
-  await fireWebhook(c.merchantId, c.externalRef ?? "", c.merchant.merchantId, "charge.succeeded", {
-    charge_id: c.chargeId,
-    mandate_id: c.mandate.mandateId,
-    external_ref: c.externalRef,
-    amount: Number(c.amount),
-    currency: "USDC",
-    // Where the money came FROM. It always lands on Arc, which is why the tx hash
-    // is an Arc mint and the source chain is reported separately.
-    source_chain: chainKey,
-    chain: "arc",
-    tx_hash: mintTxHash,
-    description: c.description,
-  },
+    if (grantId) {
+      await tx.renewalDelegation.update({ where: { id: grantId }, data: { lastRedeemedAt: new Date() } });
+    }
+    await fireWebhook(c.merchantId, c.externalRef ?? "", c.merchant.merchantId, "charge.succeeded", {
+      charge_id: c.chargeId,
+      mandate_id: c.mandate.mandateId,
+      external_ref: c.externalRef,
+      amount: Number(c.amount),
+      currency: "USDC",
+      source_chain: chainKey,
+      chain: "arc",
+      tx_hash: txHash,
+      description: c.description,
+    },
       // The charge's mode, copied from the key that created it.
-      c.isTestMode).catch((e) => console.error(`[charge] ${c.chargeId} webhook failed:`, e));
-
-  // The payer gets told too. The webhook goes to the DEVELOPER; without this the
-  // person whose wallet was debited on a standing authorization hears from
-  // nobody, which is indistinguishable from an unexplained withdrawal. Awaited
-  // rather than floated: executeCharge is the end of this charge's life, so a
-  // floating promise here would live only as long as the process and be dropped
-  // by a reload or a deploy. It never throws.
-  await sendRailChargeReceipt(c.id);
+      c.isTestMode, tx);
+    // The payer gets told too. The webhook goes to the DEVELOPER; without this
+    // the person whose wallet was debited on a standing authorization hears from
+    // nobody, which is indistinguishable from an unexplained withdrawal.
+    await enqueue(tx, "email.charge_receipt", { chargeDbId: c.id }, `charge-receipt:${c.id}`);
+  });
+  wakeJobs();
 }
 
 async function failCharge(c: ChargeContext, reason: string, detail: string) {
-  await prisma.charge.update({
-    where: { id: c.id },
-    data: { status: "failed", failureReason: `${reason}: ${detail}` },
-  });
-  await fireWebhook(c.merchantId, c.externalRef ?? "", c.merchant.merchantId, "charge.failed", {
-    charge_id: c.chargeId,
-    mandate_id: c.mandate.mandateId,
-    external_ref: c.externalRef,
-    amount: Number(c.amount),
-    currency: "USDC",
-    failure_code: reason,
-    failure_reason: detail,
-  },
+  await prisma.$transaction(async (tx) => {
+    const { count } = await tx.charge.updateMany({
+      where: { id: c.id, status: "pending" },
+      data: { status: "failed", failureReason: `${reason}: ${detail}` },
+    });
+    if (count === 0) return;
+    await fireWebhook(c.merchantId, c.externalRef ?? "", c.merchant.merchantId, "charge.failed", {
+      charge_id: c.chargeId,
+      mandate_id: c.mandate.mandateId,
+      external_ref: c.externalRef,
+      amount: Number(c.amount),
+      currency: "USDC",
+      failure_code: reason,
+      failure_reason: detail,
+    },
       // The charge's mode, copied from the key that created it.
-      c.isTestMode).catch((e) => console.error(`[charge] ${c.chargeId} webhook failed:`, e));
+      c.isTestMode, tx);
+  });
+  wakeJobs();
 }
 
-/// Collect one charge. Runs detached from the request — the API answered 202 the
-/// moment the row existed, because a cross-chain collection takes seconds to
+/// How soon to ask again about a transaction that is not mined yet.
+const CONFIRM_RETRY_MS = 20_000;
+
+/// Finish a charge that already has a transaction. False means that transaction
+/// can never be mined, so nothing was collected and the charge may start over.
+async function resumeCharge(c: ChargeContext): Promise<boolean> {
+  const txHash = c.submittedTxHash as Hex;
+  const chainId = c.submittedChainId!;
+  const outcome = await resolveSubmission({
+    txHash,
+    rawTx: c.submittedRawTx as Hex,
+    rpcUrl: rpcUrlForChain(chainId),
+    submittedAt: c.submittedAt!,
+  });
+  switch (outcome.state) {
+    case "succeeded":
+      await recordChargeSettled(
+        c, chainKeyForId(chainId) ?? String(chainId), txHash, outcome.receipt.blockNumber, c.submittedGrantId
+      );
+      console.log(`[charge] ${c.chargeId} resumed and settled (tx ${txHash})`);
+      return true;
+    case "reverted":
+      await failCharge(c, "internal_error", chargeFailureReason(`redeemDelegations reverted: ${txHash}`));
+      return true;
+    case "pending": {
+      const minutes = Math.round((Date.now() - c.submittedAt!.getTime()) / 60_000);
+      if (minutes >= 60) console.error(`[charge] ${c.chargeId} unconfirmed for ${minutes} min, tx ${txHash}`);
+      throw new RetryLater(`waiting for ${txHash}`, minutes >= 60 ? 10 * 60_000 : CONFIRM_RETRY_MS);
+    }
+    case "dropped":
+      console.warn(`[charge] ${c.chargeId}: ${txHash} was replaced and never mined, starting over`);
+      await prisma.charge.updateMany({
+        where: { id: c.id, submittedTxHash: txHash },
+        data: { submittedTxHash: null, submittedRawTx: null, submittedChainId: null, submittedGrantId: null, submittedAt: null },
+      });
+      return false;
+  }
+}
+
+/// Collect one charge. Run by the "charge.execute" job, queued in the same
+/// transaction as the charge itself, because a collection takes seconds to
 /// minutes and no HTTP client should be made to hold that open.
 ///
-/// Never throws: a charge that cannot be collected is recorded as failed, because
-/// an unhandled rejection in a detached task is a charge nobody hears about again.
+/// SAFE TO RUN AGAIN at any point. The settlement transaction is saved before it
+/// is sent, so a second run finds it and settles or re-sends that one rather
+/// than collecting twice.
+///
+/// A charge that cannot be collected is recorded as failed. It throws only when
+/// the answer is not known yet, and the job asks again later.
 export async function executeCharge(chargeDbId: string): Promise<void> {
   const c = await loadCharge(chargeDbId);
   if (!c) return void console.error(`[charge] ${chargeDbId} vanished before execution`);
   if (c.status !== "pending") return; // already settled or failed — nothing to do
+
+  if (c.submittedTxHash) {
+    const resumed = await resumeCharge(c);
+    if (resumed) return;
+  }
 
   let plan;
   try {
@@ -360,64 +387,70 @@ export async function executeCharge(chargeDbId: string): Promise<void> {
   }
 
   const fee = (c.amount * platformFeeBps()) / 10_000n;
-  const merchantShare = c.amount - fee;
   const source = getSourceChain(plan.chainKey);
 
+  let settled;
+  let recordedHere = false;
   try {
     // Before anything moves: this path cannot deploy a counterfactual account.
     assertAccountDeployed(plan.grant);
 
     /**
-     * DIRECT SETTLEMENT: one call, two transfers, nothing in between.
-     *
-     * The grant pins the creator's wallet and the treasury as its only
-     * payees, so this pays both out of the subscriber's wallet on the chain
-     * they chose and the charge is finished. No relayer balance, no CCTP
-     * burn, no BridgeTransfer row, no resume pass, and nothing that can be
-     * left stranded if a mint fails — because there is no mint.
+     * One call, two transfers, nothing in between. The grant pins the creator's
+     * wallet and the treasury as its only payees, so this pays both out of the
+     * subscriber's wallet on the chain they chose and the charge is finished.
+     * It either moves both or reverts and moves neither.
      */
-    if (directSettlementEnabled()) {
-      const wallet = walletFor(c.merchant, c.isTestMode);
-      const payees = settlementPayees(wallet);
-      if (!payees.ok) throw new Error(payees.reason);
-      const settled = await redeemSplitTransfer({
-        chainId: plan.grant.chainId,
-        delegationManager: plan.grant.delegationManager as Address,
-        context: plan.grant.context as Hex,
-        delegate: plan.grant.delegateAddress as Address,
-        token: source.usdc,
-        creator: wallet.address as Address,
-        treasury: treasuryPayee(),
-        periodAmount: c.amount,
-        fee: redeemableFee(wallet.address ?? "", fee),
-      });
-      await prisma.renewalDelegation.update({
-        where: { id: plan.grant.id },
-        data: { lastRedeemedAt: new Date() },
-      });
-      // Settled on the source chain, so that is the chain the charge cites —
-      // not Arc, which is no longer in the path.
-      await recordChargeSettled(c, plan.chainKey, settled.txHash as Hex, null);
-      console.log(
-        `[charge] ${c.chargeId} settled direct on ${plan.chainKey} (tx ${settled.txHash})`
-      );
-      return;
-    }
-
-    /**
-     * Direct settlement is the only path, so there is no middle state.
-     *
-     * The catch here used to leave the charge PENDING on a failure and say
-     * "the resume pass owns it now" — correct while a bridge could be
-     * half-finished, with the subscriber's money pulled and the mint still
-     * owed. redeemSplitTransfer has no such state: one redeemDelegations
-     * either moves both transfers or reverts and moves neither.
-     *
-     * So a failure is a failure, and the charge says so rather than sitting
-     * pending for a pass that no longer exists to pick it up.
-     */
+    const wallet = walletFor(c.merchant, c.isTestMode);
+    const payees = settlementPayees(wallet);
+    if (!payees.ok) throw new Error(payees.reason);
+    settled = await redeemSplitTransfer({
+      chainId: plan.grant.chainId,
+      delegationManager: plan.grant.delegationManager as Address,
+      context: plan.grant.context as Hex,
+      delegate: plan.grant.delegateAddress as Address,
+      token: source.usdc,
+      creator: wallet.address as Address,
+      treasury: treasuryPayee(),
+      periodAmount: c.amount,
+      fee: redeemableFee(wallet.address ?? "", fee),
+      record: async (s) => {
+        // Refuses if this charge already has a transaction: whoever saves first
+        // is the only one who sends.
+        const { count } = await prisma.charge.updateMany({
+          where: { id: c.id, status: "pending", submittedTxHash: null },
+          data: {
+            submittedTxHash: s.txHash,
+            submittedRawTx: s.rawTx,
+            submittedChainId: s.chainId,
+            submittedGrantId: plan.grant.id,
+            submittedAt: new Date(),
+          },
+        });
+        if (count !== 1) throw new Error(`charge ${c.chargeId} already has a settlement transaction`);
+        recordedHere = true;
+      },
+    });
   } catch (e) {
+    if (e instanceof SubmissionUnconfirmedError) {
+      // Not a failure: reporting one would invite the merchant to charge again
+      // for a payment that may be about to land.
+      console.warn(`[charge] ${c.chargeId}: ${e.message}`);
+      throw new RetryLater(e.message, CONFIRM_RETRY_MS);
+    }
+    // Another run may have sent one while this was planning. That transaction
+    // decides this charge, not the error seen here.
+    if (!recordedHere) {
+      const now = await prisma.charge.findUnique({ where: { id: c.id }, select: { submittedTxHash: true } });
+      if (now?.submittedTxHash) throw new RetryLater("another run is settling this charge", CONFIRM_RETRY_MS);
+    }
     console.error(`[charge] ${c.chargeId} settlement failed:`, e);
     await failCharge(c, "internal_error", chargeFailureReason(e instanceof Error ? e.message : String(e)));
+    return;
   }
+
+  // Settled on the source chain, so that is the chain the charge cites. If this
+  // write fails the job runs again and resumes from the saved transaction.
+  await recordChargeSettled(c, plan.chainKey, settled.txHash as Hex, settled.blockNumber, plan.grant.id);
+  console.log(`[charge] ${c.chargeId} settled direct on ${plan.chainKey} (tx ${settled.txHash})`);
 }

@@ -12,6 +12,7 @@
 // RenewalDelegation "revoked" stops us redeeming it. The on-chain delegation then
 // sits inert until its expiry.
 
+import { wakeJobs } from "../jobs/queue";
 import { prisma } from "../prisma";
 import { fireWebhook } from "../webhooks/delivery";
 import type { Plan, Subscription } from "@prisma/client";
@@ -39,8 +40,8 @@ export async function revokeSubscription(
   merchantPublicId: string,
   opts: { reason: string }
 ): Promise<RevokeResult> {
-  const [, delg] = await prisma.$transaction([
-    prisma.subscription.update({
+  const revoked = await prisma.$transaction(async (tx) => {
+    await tx.subscription.update({
       where: { id: sub.id },
       data: {
         status: "cancelled",
@@ -50,29 +51,31 @@ export async function revokeSubscription(
         escrowBalance: 0n,
         settlementDeadline: null,
       },
-    }),
-    prisma.renewalDelegation.updateMany({
+    });
+    const { count } = await tx.renewalDelegation.updateMany({
       where: { subscriptionId: sub.id, status: "active" },
       data: { status: "revoked" },
-    }),
+    });
     // No refund Payment row: this used to record the escrow the contract handed
     // back, and with escrow gone it only ever wrote a 0-value "refund" that never
     // happened. A refund row is now written when money actually moves, or not at
     // all.
-  ]);
 
-  await fireWebhook(sub.merchantId, sub.externalRef, merchantPublicId, "subscription.cancelled", {
-    subscription_id: sub.subscriptionId,
-    plan_id: sub.plan.planId,
-    cancel_reason: opts.reason,
-    wallet_address: sub.walletAddress,
-    cancelled_at: new Date().toISOString(),
-    revoked_delegations: delg.count,
-  },
-    // The subscription's mode.
-    sub.isTestMode);
+    await fireWebhook(sub.merchantId, sub.externalRef, merchantPublicId, "subscription.cancelled", {
+      subscription_id: sub.subscriptionId,
+      plan_id: sub.plan.planId,
+      cancel_reason: opts.reason,
+      wallet_address: sub.walletAddress,
+      cancelled_at: new Date().toISOString(),
+      revoked_delegations: count,
+    },
+      // The subscription's mode.
+      sub.isTestMode, tx);
+    return count;
+  });
+  wakeJobs();
 
-  return { revokedDelegations: delg.count };
+  return { revokedDelegations: revoked };
 }
 
 /**
@@ -94,10 +97,20 @@ export async function retirePriorActiveSubscriptions(params: {
 }): Promise<number> {
   const { merchantId, merchantPublicId, customerDbId, subscriberEmail, exceptSubscriptionId } = params;
 
+  // Only what came BEFORE it. This runs from a queue, so it can run late, and by
+  // then the customer may have moved on again: retiring everything but this one
+  // would cancel the plan they just bought.
+  const kept = await prisma.subscription.findUnique({
+    where: { id: exceptSubscriptionId },
+    select: { createdAt: true },
+  });
+  if (!kept) return 0;
+
   const prior = await prisma.subscription.findMany({
     where: {
       merchantId,
       id: { not: exceptSubscriptionId },
+      createdAt: { lt: kept.createdAt },
       status: { in: ["active", "trialing", "past_due"] },
       // The customer is the anchor: only subscriptions belonging to the identity
       // that just proved itself may be retired. Matching on subscriberEmail alone

@@ -14,12 +14,11 @@ import { platformFeeBps } from "../platform-fee";
 import { prisma } from "../prisma";
 import { ids } from "../ids";
 import { fireWebhook } from "../webhooks/delivery";
-import { sendPaymentReceipt } from "../email/receipt";
+import { enqueue, wakeJobs } from "../jobs/queue";
 import { resolveCheckoutCustomer, maskEmail } from "./identity";
 import { findWalletConflict, walletConflictMessage } from "./wallet-guard";
 import { findSameTierSubscription } from "./same-tier";
 import { resolveTier } from "./tiers";
-import { retirePriorActiveSubscriptions } from "../subscriptions/revoke";
 import type { CheckoutSession, Merchant, Plan } from "@prisma/client";
 
 /// The platform's cut, in basis points — the same figure delegated-renewal.ts and
@@ -90,8 +89,11 @@ export async function completeCheckoutSession(input: CompleteCheckoutInput) {
   // Arc is both the settlement chain and the default funding chain.
   const paidFromChain = input.sourceChain ?? "arc";
 
-  // A plan closed (deleted) mid-checkout can't be activated.
-  if (session.plan.archived) {
+  // A plan closed (deleted) mid-checkout can't be activated. Unless it has been
+  // paid for: then refusing would keep the money and give nothing. The
+  // activation checks this before it collects.
+  const alreadyPaid = platformSettled && !!txHash;
+  if (session.plan.archived && !alreadyPaid) {
     throw new CheckoutVerificationError("This plan is no longer available.", 409);
   }
 
@@ -185,168 +187,182 @@ export async function completeCheckoutSession(input: CompleteCheckoutInput) {
     );
   }
 
-  const subscription = await prisma.subscription.create({
-    data: {
-      subscriptionId: ids.subscription(),
-      merchantId: session.merchantId,
-      planId: plan.id,
-      // WHICH tier, as a reference. Null for the plan's default tier, which has
-      // no PlanTier row of its own. resolveTier has always returned this; it
-      // simply was not kept, so "is this the same tier?" could only be answered
-      // by comparing prices — which two tiers may share, and which a repriced
-      // tier stops matching.
-      planTierId: tier.tierId,
-      // Snapshot the chosen tier's terms so they're immutable for this sub and the
-      // billing engine never re-reads a mutated/closed plan.
-      amount: tier.amount,
-      interval: tier.interval,
-      externalRef: session.externalRef,
-      walletAddress: walletAddress.toLowerCase(),
-      subscriberEmail: normalizedEmail,
-      customerId: customer?.customerDbId ?? null,
-      status: hasTrial ? "trialing" : "active",
-      activationMethod,
-      isTestMode: session.isTestMode,
-      onChainSubId: null,
-      // No contract is involved, so naming one would be a lie a support ticket
-      // would later be answered with.
-      contractAddress: null,
-      allowanceTxHash: allowanceTxHash ?? null,
-      activationTxHash: txHash ?? null,
-      escrowBalance,
-      settlementDeadline,
-      currentPeriodStart: now,
-      currentPeriodEnd: periodEnd,
-      trialStart: hasTrial ? now : null,
-      trialEnd: hasTrial ? addDays(now, tier.trialDays) : null,
-    },
-  });
+  // Everything below commits together: the subscription, its grants, the
+  // payment, the session and the events that announce them. This was a dozen
+  // separate writes, and a restart among them left someone charged with half a
+  // subscription, or free to pay for a second one.
+  const subscription = await prisma.$transaction(async (tx) => {
+    const claimed = await tx.checkoutSession.updateMany({
+      where: { id: session.id, status: { not: "complete" } },
+      data: { status: "complete" },
+    });
+    if (claimed.count === 0) {
+      // Completed by an earlier run. Hand back what it made.
+      const done = await tx.checkoutSession.findUniqueOrThrow({ where: { id: session.id }, select: { subscriptionId: true } });
+      return tx.subscription.findUniqueOrThrow({ where: { subscriptionId: done.subscriptionId! } });
+    }
 
-  // Link any renewal mandates granted during this checkout (bound to the session
-  // at grant time) to the new subscription, so the delegated pass can redeem them.
-  await prisma.renewalDelegation.updateMany({
-    where: { sessionId: session.sessionId, subscriptionId: null },
-    data: { subscriptionId: subscription.id },
-  });
+    const subscription = await tx.subscription.create({
+      data: {
+        subscriptionId: ids.subscription(),
+        merchantId: session.merchantId,
+        planId: plan.id,
+        // WHICH tier, as a reference. Null for the plan's default tier, which has
+        // no PlanTier row of its own. resolveTier has always returned this; it
+        // simply was not kept, so "is this the same tier?" could only be answered
+        // by comparing prices — which two tiers may share, and which a repriced
+        // tier stops matching.
+        planTierId: tier.tierId,
+        // Snapshot the chosen tier's terms so they're immutable for this sub and the
+        // billing engine never re-reads a mutated/closed plan.
+        amount: tier.amount,
+        interval: tier.interval,
+        externalRef: session.externalRef,
+        walletAddress: walletAddress.toLowerCase(),
+        subscriberEmail: normalizedEmail,
+        customerId: customer?.customerDbId ?? null,
+        status: hasTrial ? "trialing" : "active",
+        activationMethod,
+        isTestMode: session.isTestMode,
+        onChainSubId: null,
+        // No contract is involved, so naming one would be a lie a support ticket
+        // would later be answered with.
+        contractAddress: null,
+        allowanceTxHash: allowanceTxHash ?? null,
+        activationTxHash: txHash ?? null,
+        escrowBalance,
+        settlementDeadline,
+        currentPeriodStart: now,
+        currentPeriodEnd: periodEnd,
+        trialStart: hasTrial ? now : null,
+        trialEnd: hasTrial ? addDays(now, tier.trialDays) : null,
+      },
+    });
 
-  // Enforce one active subscription per customer per merchant: retire any prior
-  // active sub for this (email-anchored) customer. This is what makes an upgrade
-  // atomic — the old plan's allowance + cross-chain delegation are revoked so it
-  // can never bill alongside the new plan. Best-effort: a retire failure must not
-  // undo the activation the subscriber just paid for.
-  await retirePriorActiveSubscriptions({
-    merchantId: session.merchantId,
-    merchantPublicId: session.merchant.merchantId,
-    customerDbId: customer.customerDbId,
-    subscriberEmail: normalizedEmail,
-    exceptSubscriptionId: subscription.id,
-  });
+    // Link any renewal mandates granted during this checkout (bound to the session
+    // at grant time) to the new subscription, so the delegated pass can redeem them.
+    await tx.renewalDelegation.updateMany({
+      where: { sessionId: session.sessionId, subscriptionId: null },
+      data: { subscriptionId: subscription.id },
+    });
 
+    // Enforce one active subscription per customer per merchant: retire any prior
+    // active sub for this (email-anchored) customer. This is what makes an upgrade
+    // atomic — the old plan's allowance + cross-chain delegation are revoked so it
+    // can never bill alongside the new plan. A job, because a failure to retire
+    // must not undo the activation the subscriber just paid for, and must not be
+    // forgotten either.
+    await enqueue(
+      tx,
+      "subscription.retire_prior",
+      {
+        merchantId: session.merchantId,
+        merchantPublicId: session.merchant.merchantId,
+        customerDbId: customer.customerDbId ?? null,
+        subscriberEmail: normalizedEmail,
+        exceptSubscriptionId: subscription.id,
+      },
+      `retire-prior:${subscription.id}`
+    );
 
-  const initialPayment = await prisma.payment.create({
-    data: {
-      paymentId: ids.payment(),
-      merchantId: session.merchantId,
-      subscriptionId: subscription.id,
-      amount: hasTrial ? 0n : tier.amount,
+    const initialPayment = await tx.payment.create({
+      data: {
+        paymentId: ids.payment(),
+        merchantId: session.merchantId,
+        subscriptionId: subscription.id,
+        amount: hasTrial ? 0n : tier.amount,
+        currency: plan.currency,
+        // Escrowed first payments stay "pending" until settlement pushes them out.
+        // A platform-settled one was never escrowed — the merchant was paid by the
+        // mint, seconds ago — so "pending" would be a lie that never resolves:
+        // settleDuePeriods only looks at rows with escrowBalance > 0, so nothing
+        // would ever move it.
+        status: hasTrial || platformSettled ? "succeeded" : "pending",
+        type: "initial",
+        isTestMode: session.isTestMode,
+        txHash: txHash ?? null,
+        blockNumber: blockNumber ? BigInt(blockNumber) : null,
+        chain: paidFromChain,
+      },
+    });
+
+    // The subscriber's receipt, sent now rather than when the escrow settles a day
+    // later — they have paid, and that is when a receipt is expected. Zero-value
+    // trial starts are filtered inside the sender.
+    await enqueue(tx, "email.payment_receipt", { paymentDbId: initialPayment.id }, `payment-receipt:${initialPayment.id}`);
+
+    await tx.checkoutSession.update({
+      where: { id: session.id },
+      data: { subscriptionId: subscription.subscriptionId },
+    });
+
+    const eventData = {
+      subscription_id: subscription.subscriptionId,
+      plan_id: plan.planId,
+      plan_name: plan.name,
+      tier_id: tier.tierId,
+      tier_name: tier.tierName,
+      amount: Number(tier.amount),
       currency: plan.currency,
-      // Escrowed first payments stay "pending" until settlement pushes them out.
-      // A platform-settled one was never escrowed — the merchant was paid by the
-      // mint, seconds ago — so "pending" would be a lie that never resolves:
-      // settleDuePeriods only looks at rows with escrowBalance > 0, so nothing
-      // would ever move it.
-      status: hasTrial || platformSettled ? "succeeded" : "pending",
-      type: "initial",
-      isTestMode: session.isTestMode,
-      txHash: txHash ?? null,
-      blockNumber: blockNumber ? BigInt(blockNumber) : null,
+      interval: tier.interval,
+      status: subscription.status,
+      activation_method: activationMethod,
+      wallet_address: walletAddress.toLowerCase(),
+      // Stable, email-anchored identity — constant across the customer's wallets
+      customer_id: customer?.customerId ?? null,
+      subscriber_email: normalizedEmail,
+      tx_hash: txHash ?? null,
+      allowance_tx_hash: allowanceTxHash ?? null,
+      block_number: blockNumber ?? null,
       chain: paidFromChain,
-    },
-  });
+      /**
+       * Where it settled. Under direct settlement that is the chain it was paid
+       * from — there is no bridge and no Arc mint, so naming Arc would point a
+       * developer at an explorer that has never seen this tx_hash.
+       */
+      // The chain they paid from, always — there is no bridge to a settlement
+      // chain any more, so there is no second answer to give.
+      settlement_chain: paidFromChain,
+      current_period_end: periodEnd.toISOString(),
+      trial_end: subscription.trialEnd?.toISOString() ?? null,
+      // Nothing is escrowed, so there is no window to settle at the end of.
+      settlement_deadline: null,
+    };
 
-  // The subscriber's receipt, sent now rather than when the escrow settles a day
-  // later — they have paid, and that is when a receipt is expected. Zero-value
-  // trial starts are filtered inside the sender.
-  //
-  // AWAITED, unlike the billing-loop call sites. This runs inside a request
-  // handler, and a floating promise here is only as durable as the process: a
-  // dev-server reload or a deploy between the response and the provider call
-  // drops the receipt with nothing to show for it. sendPaymentReceipt catches
-  // its own errors and resolves either way, so awaiting cannot fail checkout —
-  // it only guarantees the attempt actually happens.
-  await sendPaymentReceipt(initialPayment.id);
+    // One at a time: a transaction is a single connection.
+    await fireWebhook(session.merchantId, session.externalRef, session.merchant.merchantId,
+        "checkout.session.completed", eventData,
+          // The checkout session's mode.
+          session.isTestMode, tx);
+    await fireWebhook(session.merchantId, session.externalRef, session.merchant.merchantId,
+        "subscription.created", eventData,
+          // The checkout session's mode.
+          session.isTestMode, tx);
+      // The money is already in the merchant's wallet, so the event that says so
+      // belongs here. On the escrowed path settleDuePeriods fires it a day later;
+      // this path never reaches settleDuePeriods, and without this the merchant
+      // would be paid and never told.
+    if (platformSettled && !hasTrial) {
+      await fireWebhook(session.merchantId, session.externalRef, session.merchant.merchantId,
+              "payment.succeeded", {
+                subscription_id: subscription.subscriptionId,
+                plan_id: plan.planId,
+                amount: Number(tier.amount),
+                merchant_share: Number(tier.amount - (tier.amount * platformFeeBps()) / 10_000n),
+                platform_fee: Number((tier.amount * platformFeeBps()) / 10_000n),
+                currency: plan.currency,
+                type: "initial",
+                tx_hash: txHash ?? null,
+                chain: "arc",
+                source_chain: paidFromChain,
+              },
+          // The checkout session's mode.
+          session.isTestMode, tx);
+    }
 
-  await prisma.checkoutSession.update({
-    where: { id: session.id },
-    data: { status: "complete", subscriptionId: subscription.subscriptionId },
-  });
-
-  const eventData = {
-    subscription_id: subscription.subscriptionId,
-    plan_id: plan.planId,
-    plan_name: plan.name,
-    tier_id: tier.tierId,
-    tier_name: tier.tierName,
-    amount: Number(tier.amount),
-    currency: plan.currency,
-    interval: tier.interval,
-    status: subscription.status,
-    activation_method: activationMethod,
-    wallet_address: walletAddress.toLowerCase(),
-    // Stable, email-anchored identity — constant across the customer's wallets
-    customer_id: customer?.customerId ?? null,
-    subscriber_email: normalizedEmail,
-    tx_hash: txHash ?? null,
-    allowance_tx_hash: allowanceTxHash ?? null,
-    block_number: blockNumber ?? null,
-    chain: paidFromChain,
-    /**
-     * Where it settled. Under direct settlement that is the chain it was paid
-     * from — there is no bridge and no Arc mint, so naming Arc would point a
-     * developer at an explorer that has never seen this tx_hash.
-     */
-    // The chain they paid from, always — there is no bridge to a settlement
-    // chain any more, so there is no second answer to give.
-    settlement_chain: paidFromChain,
-    current_period_end: periodEnd.toISOString(),
-    trial_end: subscription.trialEnd?.toISOString() ?? null,
-    // Nothing is escrowed, so there is no window to settle at the end of.
-    settlement_deadline: null,
-  };
-
-  await Promise.all([
-    fireWebhook(session.merchantId, session.externalRef, session.merchant.merchantId,
-      "checkout.session.completed", eventData,
-        // The checkout session's mode.
-        session.isTestMode),
-    fireWebhook(session.merchantId, session.externalRef, session.merchant.merchantId,
-      "subscription.created", eventData,
-        // The checkout session's mode.
-        session.isTestMode),
-    // The money is already in the merchant's wallet, so the event that says so
-    // belongs here. On the escrowed path settleDuePeriods fires it a day later;
-    // this path never reaches settleDuePeriods, and without this the merchant
-    // would be paid and never told.
-    ...(platformSettled && !hasTrial
-      ? [
-          fireWebhook(session.merchantId, session.externalRef, session.merchant.merchantId,
-            "payment.succeeded", {
-              subscription_id: subscription.subscriptionId,
-              plan_id: plan.planId,
-              amount: Number(tier.amount),
-              merchant_share: Number(tier.amount - (tier.amount * platformFeeBps()) / 10_000n),
-              platform_fee: Number((tier.amount * platformFeeBps()) / 10_000n),
-              currency: plan.currency,
-              type: "initial",
-              tx_hash: txHash ?? null,
-              chain: "arc",
-              source_chain: paidFromChain,
-            },
-        // The checkout session's mode.
-        session.isTestMode),
-        ]
-      : []),
-  ]);
+    return subscription;
+  }, { timeout: 20_000 });
+  wakeJobs();
 
   const redirectUrl = session.successUrl.includes("{SESSION_ID}")
     ? session.successUrl.replace("{SESSION_ID}", session.sessionId)

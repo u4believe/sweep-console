@@ -87,5 +87,7 @@ export async function completeKey(id: string, status: number, body: unknown): Pr
 /// Drop the claim so the SAME key can be retried. Call ONLY when the request
 /// moved no funds — otherwise the record must stand, or a retry would charge again.
 export async function releaseKey(id: string): Promise<void> {
-  await prisma.idempotencyKey.deleteMany({ where: { id } });
+  // Never a completed one. A commit whose reply was lost looks like a failure to
+  // the caller, and dropping its key would let the retry charge a second time.
+  await prisma.idempotencyKey.deleteMany({ where: { id, status: "in_flight" } });
 }

@@ -54,7 +54,7 @@ import {
 } from "viem";
 import { rpcUrlForChain } from "./delegation";
 import { getRelayerAccount } from "./signers";
-import { withNonce } from "./nonce";
+import { awaitReceipt, submitTransaction, type RecordSubmission } from "./submission";
 
 /**
  * MetaMask's EIP7702StatelessDeleGator.
@@ -208,6 +208,8 @@ export async function redeemBatchVia7702(input: {
   chainId: number;
   owner: LocalAccount;
   items: Redeem7702Item[];
+  /** Saves the signed transaction before it is sent. See submission.ts. */
+  record?: RecordSubmission;
 }): Promise<Redeem7702Result> {
   if (input.items.length === 0) {
     return { txHash: "0x" as Hex, results: new Map() };
@@ -265,17 +267,20 @@ export async function redeemBatchVia7702(input: {
         ]
       : undefined;
 
-  const txHash = await withNonce(input.owner.address, input.chainId, publicClient, (nonce) =>
-    wallet.sendTransaction({
+  const txHash = await submitTransaction({
+    publicClient,
+    walletClient: wallet,
+    chainId: input.chainId,
+    record: input.record,
+    request: {
       to: input.owner.address,
       data,
-      nonce,
       chain,
       ...(authorizationList ? { authorizationList } : {}),
-    })
-  );
+    },
+  });
 
-  const receipt = await publicClient.waitForTransactionReceipt({ hash: txHash });
+  const receipt = await awaitReceipt(publicClient, txHash, !!input.record);
   const ok = receipt.status === "success";
 
   /**

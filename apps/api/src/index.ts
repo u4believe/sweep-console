@@ -25,6 +25,7 @@ import { devRouter } from "./routes/dev";
 import { IS_DEV, DEV_ROUTES_ENABLED } from "./lib/env";
 import { circleWebhooksRouter } from "./routes/circle-webhooks";
 import { apiLimiter, authLimiter, clientErrorLimiter } from "./middleware/rateLimit";
+import { queuesFor, startJobWorker } from "./lib/jobs/worker";
 import { startBillingEngine } from "./billing/scheduler";
 import { prisma } from "./lib/prisma";
 import { isMainnet } from "./lib/gateway/chains";
@@ -313,6 +314,7 @@ async function start() {
   if (process.env.BILLING_IN_PROCESS === "true") {
     startBillingEngine();
   }
+  const stopJobs = startJobWorker(queuesFor("api"));
 
   // Release DB connections on shutdown. `tsx watch` SIGTERMs the old process on
   // every file change; without this the connections linger on the pooler and,
@@ -323,6 +325,9 @@ async function start() {
     shuttingDown = true;
     console.log(`[api] ${signal} — closing server + DB connections`);
     server.close();
+    // This exited at once, killing any charge that was mid-collection. Jobs now
+    // survive that, but finishing one is better than resuming it.
+    await stopJobs(20_000);
     await prisma.$disconnect().catch(() => {});
     process.exit(0);
   };

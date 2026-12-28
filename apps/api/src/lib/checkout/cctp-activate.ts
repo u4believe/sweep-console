@@ -33,7 +33,9 @@ import {
   getPublicClient,
   getUsdcAddress,
 } from "../chain/contract";
-import { assertAccountDeployed, redeemPeriodicTransfer, redeemSplitTransfer, rpcUrlForChain } from "../chain/delegation";
+import { assertAccountDeployed, redeemSplitTransfer, rpcUrlForChain } from "../chain/delegation";
+import { resolveSubmission, SubmissionUnconfirmedError } from "../chain/submission";
+import { RetryLater } from "../jobs/retry";
 import { settlementTargetFor } from "../chain/settlement-target";
 import { walletFor } from "../merchant-wallet";
 import { getSettlementAddress } from "../chain/signers";
@@ -101,13 +103,68 @@ export async function executeCrossChainActivation(sweepDbId: string): Promise<vo
       include: { session: { include: { plan: true, merchant: true } } },
     })
   );
+  if (sweep.status === "complete" || sweep.status === "failed") return;
   const session = sweep.session;
   const plan = session.plan;
   const subscriber = sweep.walletAddress as Hex;
   const tier = await resolveTier(plan, session.tierId);
   const amount = tier.amount;
 
+  // Once the payment has gone through there is only one acceptable ending, so
+  // from there a problem is retried by the job and never shown as "failed":
+  // that would invite the payer to pay again.
+  const finishPaid = async (txHash: Hex, chainId: number, grantId: string) => {
+    const chainKey = chainKeyForId(chainId) ?? String(chainId);
+    // The grant's period is spent. The enforcer knows; the renewal pass reads this.
+    await prisma.renewalDelegation.update({
+      where: { id: grantId },
+      data: { lastRedeemedAt: new Date(), lastRedeemTx: txHash },
+    });
+    await completeCheckoutSession({
+      session,
+      walletAddress: subscriber,
+      activationMethod: "cctp",
+      email: sweep.subscriberEmail,
+      customerDbId: sweep.customerId,
+      // The settlement itself is the receipt — there is no mint to cite.
+      txHash,
+      platformSettled: true,
+      sourceChain: chainKey,
+    });
+    await prisma.sweep.update({
+      where: { id: sweepDbId },
+      data: { status: "complete", activationTxHash: txHash, sourceChain: chainKey, error: null },
+    });
+    console.log(`[checkout/cctp] ${sweep.sweepId} settled direct on ${chainKey} — tx ${txHash}`);
+  };
+
+  // An earlier run already sent a payment. That one decides, not a new one.
+  if (sweep.submittedTxHash) {
+    const txHash = sweep.submittedTxHash as Hex;
+    const outcome = await resolveSubmission({
+      txHash,
+      rawTx: sweep.submittedRawTx as Hex,
+      rpcUrl: rpcUrlForChain(sweep.submittedChainId!),
+      submittedAt: sweep.submittedAt!,
+    });
+    if (outcome.state === "succeeded") {
+      return finishPaid(txHash, sweep.submittedChainId!, sweep.submittedGrantId!);
+    }
+    if (outcome.state === "reverted") {
+      return setSweepStatus(sweepDbId, "failed", `the payment reverted: ${txHash}`);
+    }
+    if (outcome.state === "pending") throw new RetryLater(`waiting for ${txHash}`, 5_000);
+    await prisma.sweep.update({
+      where: { id: sweepDbId },
+      data: { submittedTxHash: null, submittedRawTx: null, submittedChainId: null, submittedGrantId: null, submittedAt: null },
+    });
+  }
+
+  let paid: { txHash: Hex; chainId: number; grantId: string } | null = null;
+  let recordedHere = false;
   try {
+    if (plan.archived) throw new Error("This plan is no longer available.");
+
     // Delegations granted during enable are bound to the session. Pick a granted
     // source chain that currently holds at least one period.
     const mandates = await prisma.renewalDelegation.findMany({
@@ -130,7 +187,6 @@ export async function executeCrossChainActivation(sweepDbId: string): Promise<vo
     // collection happens when the trial ends: transitionTrials flips the status
     // and leaves the period due, and the renewal pass collects it.
     if (tier.trialDays > 0) {
-      await setSweepStatus(sweepDbId, "complete");
       await completeCheckoutSession({
         session,
         walletAddress: subscriber,
@@ -250,6 +306,31 @@ export async function executeCrossChainActivation(sweepDbId: string): Promise<vo
      */
     await setSweepStatus(sweepDbId, "depositing");
     const settled = await redeemSplitTransfer({
+      record: async (s) => {
+        await prisma.$transaction(async (tx) => {
+          // Locks the session, so two tabs paying for it take turns here and the
+          // second finds the first one's payment.
+          const [row] = await tx.$queryRaw<{ status: string }[]>`
+            SELECT "status" FROM "checkout_sessions" WHERE "id" = ${session.id} FOR UPDATE`;
+          if (row?.status === "complete") throw new Error("this checkout is already complete");
+          const other = await tx.sweep.findFirst({
+            where: { sessionId: session.id, status: { not: "failed" }, submittedTxHash: { not: null } },
+            select: { sweepId: true },
+          });
+          if (other) throw new Error(`${other.sweepId} already sent a payment for this checkout`);
+          await tx.sweep.update({
+            where: { id: sweepDbId },
+            data: {
+              submittedTxHash: s.txHash,
+              submittedRawTx: s.rawTx,
+              submittedChainId: s.chainId,
+              submittedGrantId: mandate.id,
+              submittedAt: new Date(),
+            },
+          });
+        });
+        recordedHere = true;
+      },
       chainId: mandate.chainId,
       delegationManager: mandate.delegationManager as Address,
       context: mandate.context as Hex,
@@ -261,41 +342,19 @@ export async function executeCrossChainActivation(sweepDbId: string): Promise<vo
       fee: redeemableFee(payout, fee),
     });
 
-    // The grant's period is spent. The enforcer knows; the database did not,
-    // and the renewal pass reads this.
-    await prisma.renewalDelegation.update({
-      where: { id: mandate.id },
-      data: { lastRedeemedAt: new Date(), lastRedeemTx: settled.txHash },
-    });
-
-    await completeCheckoutSession({
-      session,
-      walletAddress: subscriber,
-      activationMethod: "cctp",
-      email: sweep.subscriberEmail,
-      customerDbId: sweep.customerId,
-      // The settlement itself is the receipt — there is no mint to cite.
-      txHash: settled.txHash,
-      platformSettled: true,
-      sourceChain: chosenKey,
-    });
-
-    await withRetry(() =>
-      prisma.sweep.update({
-        where: { id: sweepDbId },
-        data: {
-          status: "complete",
-          activationTxHash: settled.txHash,
-          sourceChain: chosenKey,
-          error: null,
-        },
-      })
-    );
-    console.log(
-      `[checkout/cctp] ${sweep.sweepId} settled direct on ${chosenKey} — tx ${settled.txHash}`
-    );
+    paid = { txHash: settled.txHash as Hex, chainId: mandate.chainId, grantId: mandate.id };
   } catch (e) {
+    if (e instanceof SubmissionUnconfirmedError) {
+      console.warn(`[checkout/cctp] ${sweep.sweepId}: ${e.message}`);
+      throw new RetryLater(e.message, 5_000);
+    }
+    if (!recordedHere) {
+      const now = await prisma.sweep.findUnique({ where: { id: sweepDbId }, select: { submittedTxHash: true } });
+      if (now?.submittedTxHash) throw new RetryLater("another run is taking this payment", 5_000);
+    }
     console.error(`[checkout/cctp] ${sweep.sweepId} activation failed:`, e);
     await setSweepStatus(sweepDbId, "failed", String(e instanceof Error ? e.message : e).slice(0, 500));
+    return;
   }
+  await finishPaid(paid.txHash, paid.chainId, paid.grantId);
 }

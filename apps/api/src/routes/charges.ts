@@ -29,8 +29,8 @@ import { merchantScope, verifyApiKey, type AuthedRequest } from "../middleware/a
 import { requireExternalRail } from "../middleware/externalRail";
 import { ok, err, validationError } from "../lib/response";
 import { belowChargeFloor, chargeFloorRefusal } from "../lib/charge-floor";
-import { claimKey, completeKey, releaseKey, hashRequest } from "../lib/idempotency";
-import { executeCharge } from "../billing/direct-charge";
+import { claimKey, releaseKey, hashRequest } from "../lib/idempotency";
+import { enqueue, wakeJobs } from "../lib/jobs/queue";
 import { mandatePeriodStart, periodCommitted } from "../lib/rail";
 import { directSettlementEnabled } from "../lib/chain/direct-settlement";
 
@@ -247,6 +247,14 @@ chargesRouter.post("/", verifyApiKey, requireExternalRail, async (req, res) => {
           },
           select: { ...SELECT, id: true },
         });
+        // With the charge, not after it: a charge with no job would never be
+        // collected, and one whose key was left "in flight" could not be
+        // retried by the developer who made it.
+        await enqueue(tx, "charge.execute", { chargeDbId: created.id }, `charge:${created.id}`);
+        await tx.idempotencyKey.update({
+          where: { id: claim.id },
+          data: { status: "completed", responseStatus: 202, responseBody: serialize(created) as Prisma.InputJsonValue },
+        });
         return { kind: "ok" as const, charge: created };
       },
       { isolationLevel: "Serializable" }
@@ -274,15 +282,10 @@ chargesRouter.post("/", verifyApiKey, requireExternalRail, async (req, res) => {
   }
   const charge = outcome.charge;
 
-  const body = serialize(charge);
-  await completeKey(claim.id, 202, body);
+  // Collected by a job, which outlives this request and this process.
+  wakeJobs();
 
-  // Detached: the collection outlives this request by design. executeCharge never
-  // throws — a charge that cannot be collected records itself as failed, because
-  // an unhandled rejection here is a charge nobody hears about again.
-  void executeCharge(charge.id);
-
-  return res.status(202).json(body);
+  return res.status(202).json(serialize(charge));
 });
 
 // ─── GET /v1/charges/:id ──────────────────────────────────────────────────────

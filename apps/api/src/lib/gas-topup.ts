@@ -52,6 +52,7 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 import { prisma, withRetry } from "./prisma";
 import { getSourceClient, supportedSourceChains, type SourceChain } from "./gateway/chains";
+import { submitTransaction, SubmissionUnconfirmedError } from "./chain/submission";
 
 /**
  * Gas the upgrade may need, per chain key.
@@ -269,9 +270,19 @@ export async function topUpForUpgrade(input: {
       chain: source.chain,
       transport: http(process.env[`RPC_URL_${source.key.toUpperCase()}`]),
     });
-    const txHash = await wallet.sendTransaction({ to: address, value: shortfall });
+    // Through the shared nonce allocator, like every other relayer send. This
+    // let viem pick the nonce, so two payers topped up at once could be given
+    // the same one and one of the two would be dropped.
+    const txHash = await submitTransaction({
+      publicClient: client,
+      walletClient: wallet,
+      chainId: input.chainId,
+      request: { to: address, value: shortfall },
+      record: async (s) => {
+        await prisma.gasTopUp.update({ where: { id: rowId }, data: { txHash: s.txHash } });
+      },
+    });
     sentHash = txHash;
-    await prisma.gasTopUp.update({ where: { id: rowId }, data: { txHash } });
     // Wait, so the payer's balance is there when MetaMask opens the prompt.
     const receipt = await client.waitForTransactionReceipt({ hash: txHash, timeout: 60_000 });
     if (receipt.status !== "success") throw new Error(`top-up ${txHash} reverted`);
@@ -282,7 +293,7 @@ export async function topUpForUpgrade(input: {
     return { funded: true, amountWei: shortfall.toString(), txHash, chainId: input.chainId };
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
-    if (sentHash) {
+    if (sentHash || e instanceof SubmissionUnconfirmedError) {
       // Sent but unconfirmed (a receipt timeout, say): it may still land, so
       // the reservation stays and the address is never funded twice.
       await prisma.gasTopUp.update({ where: { id: rowId }, data: { status: "failed" } }).catch(() => undefined);

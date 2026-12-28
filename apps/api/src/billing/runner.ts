@@ -5,6 +5,17 @@
 // process starts the same engine — don't run both, or the crons double up.
 import "dotenv/config";
 import { startBillingEngine } from "./scheduler";
+import { queuesFor, startJobWorker } from "../lib/jobs/worker";
 
 console.log("[billing-runner] Starting Sweep Console billing engine (standalone)...");
 startBillingEngine();
+
+// Set JOB_QUEUES on this service to have it collect charges and send webhooks
+// as well (or instead of the API). It takes none by default.
+const stopJobs = startJobWorker(queuesFor("worker"));
+for (const signal of ["SIGTERM", "SIGINT"] as const) {
+  process.once(signal, () => {
+    console.log(`[billing-runner] ${signal}`);
+    void stopJobs(20_000).finally(() => process.exit(0));
+  });
+}

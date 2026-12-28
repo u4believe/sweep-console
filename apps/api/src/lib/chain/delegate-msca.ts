@@ -66,6 +66,7 @@ import { toCircleSmartAccount } from "@circle-fin/modular-wallets-core";
 import { getGasRelayerAccount, getRelayerAccount, type RelayerMode } from "./signers";
 import { rpcUrlForChain } from "./delegation";
 import { withNonce } from "./nonce";
+import { awaitReceipt, submitTransaction, type RecordSubmission } from "./submission";
 import { delegate7702Enabled } from "./delegate-7702";
 
 const ENTRY_POINT: Address = "0x0000000071727De22E5E9d8BAf0edAc6f37da032";
@@ -152,22 +153,6 @@ const CALL_GAS = 700_000n;
 const VERIFICATION_GAS = 300_000n;
 const PRE_VERIFICATION_GAS = 80_000n;
 
-/**
- * Extra verification gas when the operation also DEPLOYS the account.
- *
- * An MSCA's first operation on a chain carries its initCode, so validation
- * runs the factory and writes a new account before it validates anything —
- * work a steady-state redeem never does. VERIFICATION_GAS alone is sized for
- * the steady state, so the first op on each chain was the one most likely to
- * run out of it, and the only one that could not be retried into success.
- *
- * It matters now because the delegate MSCA is counterfactual on any chain it
- * has not redeemed on yet, which is where a first live charge would land.
- * Over-providing costs nothing: unused gas is refunded, and the EntryPoint
- * charges for what was spent, not what was offered.
- */
-const DEPLOY_VERIFICATION_GAS = 500_000n;
-
 /** Keep this much ETH deposited at the EntryPoint for each delegate MSCA. */
 function depositFloor(): bigint {
   const raw = process.env.DELEGATE_MSCA_DEPOSIT_FLOOR_ETH;
@@ -178,39 +163,6 @@ function depositFloor(): bigint {
   } catch {
     return parseEther("0.002");
   }
-}
-
-/**
- * The initCode that deploys this account, or "0x" when it already exists.
- *
- * The self-bundler omitted this entirely, so every UserOperation it sent named
- * a sender that had no code. The EntryPoint rejects that in validation with
- * AA20 — an early revert, no logs, ~72k gas — which is what a mainnet redeem
- * did twice on 2026-10-21 while the deposit sat funded and untouched.
- *
- * It never showed on testnet because those delegate MSCAs had been deployed by
- * earlier probes, and an account only needs initCode once.
- *
- * Returning "0x" for a deployed account is not an optimisation: sending
- * initCode for an account that exists is AA10, so this has to be read from the
- * chain each time rather than cached.
- */
-async function initCodeFor(
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  account: any,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  publicClient: any
-): Promise<Hex> {
-  const code = await publicClient.getCode({ address: account.address }).catch(() => undefined);
-  if (code && code !== "0x") return "0x";
-  const args = await account.getFactoryArgs?.();
-  if (!args?.factory || !args?.factoryData) {
-    throw new Error(
-      `${account.address} is not deployed and the account exposes no factory args, so the ` +
-        `UserOperation cannot deploy it. Deploy it once, or redeem through a bundler.`
-    );
-  }
-  return concat([args.factory as Hex, args.factoryData as Hex]);
 }
 
 /**
@@ -293,7 +245,7 @@ function topUpAmount(opts: {
    *
    * 100,000 gas was the cost of the deposit transaction itself. But depositing
    * is not the last thing this payer does: handleOps goes out immediately
-   * after, with a gas limit of CALL_GAS + verificationGas + PRE_VERIFICATION_GAS
+   * after, with a gas limit of CALL_GAS + VERIFICATION_GAS + PRE_VERIFICATION_GAS
    * plus headroom — around 1.28 million. Reserving a thirteenth of that let the
    * deposit take almost the whole balance and leave the operation it was
    * funding unpayable.
@@ -308,7 +260,7 @@ function topUpAmount(opts: {
    * 0.00054 sitting in the EntryPoint where it could not pay for gas. Funds
    * moved to exactly the wrong side of the account.
    */
-  const reserve = opts.maxFeePerGas * (CALL_GAS + VERIFICATION_GAS + DEPLOY_VERIFICATION_GAS + PRE_VERIFICATION_GAS + 200_000n);
+  const reserve = opts.maxFeePerGas * (CALL_GAS + VERIFICATION_GAS + PRE_VERIFICATION_GAS + 200_000n);
   const affordable = opts.ownerBalance > reserve ? opts.ownerBalance - reserve : 0n;
   if (affordable < opts.required) {
     throw new Error(
@@ -490,6 +442,8 @@ export interface SelfBundledRedeemInput {
   /** The MSCA the grant names, and the key that owns it. */
   delegate: Address;
   owner: LocalAccount;
+  /** Saves the signed transaction before it is sent. See submission.ts. */
+  record?: RecordSubmission;
 }
 
 /**
@@ -528,6 +482,12 @@ export async function redeemViaSelfBundler(
     );
   }
 
+  // An account that is not on this chain yet is deployed first, in its own
+  // transaction. The payment used to try to carry the deployment as initCode,
+  // and the first payment on a new chain reverted: the initCode was dropped
+  // before sending, and once restored it ran out of gas (AA13).
+  await ensureDelegateMscaDeployed({ chainId: input.chainId, owner: input.owner, delegate: input.delegate });
+
   const fees = await publicClient.estimateFeesPerGas();
   const maxFeePerGas = fees.maxFeePerGas;
   const maxPriorityFeePerGas = fees.maxPriorityFeePerGas;
@@ -538,12 +498,7 @@ export async function redeemViaSelfBundler(
    * owner's own ETH — the same balance that used to pay for this redeem
    * directly — so this moves where the ETH sits without needing a new key.
    */
-  // initCode first, because the floor has to cover the deploying op rather
-  // than the one after it.
-  const initCode = await initCodeFor(account, publicClient);
-  const deploying = initCode !== "0x";
-  const verificationGas = deploying ? VERIFICATION_GAS + DEPLOY_VERIFICATION_GAS : VERIFICATION_GAS;
-  const required = (CALL_GAS + verificationGas + PRE_VERIFICATION_GAS) * maxFeePerGas;
+  const required = (CALL_GAS + VERIFICATION_GAS + PRE_VERIFICATION_GAS) * maxFeePerGas;
   const deposit = await publicClient.readContract({
     address: ENTRY_POINT,
     abi: ENTRY_POINT_ABI,
@@ -602,7 +557,7 @@ export async function redeemViaSelfBundler(
     nonce,
     callData,
     callGasLimit: CALL_GAS,
-    verificationGasLimit: verificationGas,
+    verificationGasLimit: VERIFICATION_GAS,
     preVerificationGas: PRE_VERIFICATION_GAS,
     maxFeePerGas,
     maxPriorityFeePerGas,
@@ -616,9 +571,9 @@ export async function redeemViaSelfBundler(
   const op = {
     sender: p.sender,
     nonce: p.nonce,
-    initCode: (p.initCode ?? initCode) as Hex,
+    initCode: p.initCode as Hex,
     callData: p.callData,
-    accountGasLimits: packTwo(verificationGas, CALL_GAS),
+    accountGasLimits: packTwo(VERIFICATION_GAS, CALL_GAS),
     preVerificationGas: PRE_VERIFICATION_GAS,
     gasFees: packTwo(maxPriorityFeePerGas, maxFeePerGas),
     paymasterAndData: (p.paymasterAndData ?? "0x") as Hex,
@@ -631,15 +586,18 @@ export async function redeemViaSelfBundler(
    * to the MSCA, and is only realised once several operations ride in one
    * handleOps.
    */
-  const txHash = await withNonce(payer.address, input.chainId, publicClient, (n) =>
-    submitter.sendTransaction({
+  const txHash = await submitTransaction({
+    publicClient,
+    walletClient: submitter,
+    chainId: input.chainId,
+    record: input.record,
+    request: {
       to: ENTRY_POINT,
       data: encodeFunctionData({ abi: ENTRY_POINT_ABI, functionName: "handleOps", args: [[op], payer.address] }),
       gas: CALL_GAS + VERIFICATION_GAS + PRE_VERIFICATION_GAS + 200_000n,
-      nonce: n,
-    })
-  );
-  const receipt = await publicClient.waitForTransactionReceipt({ hash: txHash });
+    },
+  });
+  const receipt = await awaitReceipt(publicClient, txHash, !!input.record);
   if (receipt.status !== "success") {
     throw new Error(`handleOps reverted redeeming ${input.delegate}: ${txHash}`);
   }
@@ -724,6 +682,8 @@ export async function redeemBatchViaSelfBundler(input: {
   delegate: Address;
   owner: LocalAccount;
   items: BatchRedeemItem[];
+  /** Saves the signed transaction before it is sent. See submission.ts. */
+  record?: RecordSubmission;
 }): Promise<BatchRedeemOutcome> {
   if (input.items.length === 0) throw new Error("redeemBatchViaSelfBundler called with no items");
 
@@ -750,6 +710,12 @@ export async function redeemBatchViaSelfBundler(input: {
       `grants name delegate ${input.delegate} but the owner key derives MSCA ${account.address} — refusing to redeem`
     );
   }
+
+  // An account that is not on this chain yet is deployed first, in its own
+  // transaction. The payment used to try to carry the deployment as initCode,
+  // and the first payment on a new chain reverted: the initCode was dropped
+  // before sending, and once restored it ran out of gas (AA13).
+  await ensureDelegateMscaDeployed({ chainId: input.chainId, owner: input.owner, delegate: input.delegate });
 
   const fees = await publicClient.estimateFeesPerGas();
   const maxFeePerGas = fees.maxFeePerGas;
@@ -815,18 +781,6 @@ export async function redeemBatchViaSelfBundler(input: {
   };
   const ops: PackedOp[] = [];
   const hashToRef = new Map<string, string>();
-  // Read once: every op in this batch shares one account, and the answer
-  // cannot change mid-loop.
-  const batchInitCode = await initCodeFor(account, publicClient);
-  /**
-   * Only the FIRST item in a batch carries initCode — a second would be AA10
-   * — so only that one needs deployment-sized verification gas. They share a
-   * limit here because the cost of over-providing is nil (unused gas is
-   * refunded) and a per-item limit would be a second thing to keep in step.
-   */
-  const verificationGas =
-    batchInitCode !== "0x" ? VERIFICATION_GAS + DEPLOY_VERIFICATION_GAS : VERIFICATION_GAS;
-
   for (let i = 0; i < input.items.length; i++) {
     const item = input.items[i]!;
     const redeemCall = encodeFunctionData({
@@ -872,11 +826,9 @@ export async function redeemBatchViaSelfBundler(input: {
     ops.push({
       sender: p.sender,
       nonce: p.nonce,
-      // First op only: handleOps validates all before executing any, so op 1's
-      // initCode deploys the account and a second one would be AA10.
-      initCode: (p.initCode ?? (i === 0 ? batchInitCode : "0x")) as Hex,
+      initCode: p.initCode as Hex,
       callData: p.callData,
-      accountGasLimits: packTwo(verificationGas, CALL_GAS),
+      accountGasLimits: packTwo(VERIFICATION_GAS, CALL_GAS),
       preVerificationGas: PRE_VERIFICATION_GAS,
       gasFees: packTwo(maxPriorityFeePerGas, maxFeePerGas),
       paymasterAndData: (p.paymasterAndData ?? "0x") as Hex,
@@ -887,8 +839,15 @@ export async function redeemBatchViaSelfBundler(input: {
   const outerGas =
     (CALL_GAS + VERIFICATION_GAS + PRE_VERIFICATION_GAS) * BigInt(input.items.length) + 300_000n;
 
-  const txHash = await withNonce(payer.address, input.chainId, publicClient, (n) =>
-    submitter.sendTransaction({
+  const txHash = await submitTransaction({
+    publicClient,
+    walletClient: submitter,
+    chainId: input.chainId,
+    record: input.record,
+    // Each renewal's own operation, so its outcome can be read later without
+    // rebuilding the batch.
+    opHashes: new Map([...hashToRef].map(([hash, ref]) => [ref, hash as Hex])),
+    request: {
       to: ENTRY_POINT,
       data: encodeFunctionData({
         abi: ENTRY_POINT_ABI,
@@ -896,10 +855,9 @@ export async function redeemBatchViaSelfBundler(input: {
         args: [ops, payer.address],
       }),
       gas: outerGas,
-      nonce: n,
-    })
-  );
-  const receipt = await publicClient.waitForTransactionReceipt({ hash: txHash });
+    },
+  });
+  const receipt = await awaitReceipt(publicClient, txHash, !!input.record);
   if (receipt.status !== "success") {
     throw new Error(`handleOps reverted for the whole batch on chain ${input.chainId}: ${txHash}`);
   }
@@ -942,11 +900,8 @@ export async function redeemBatchViaSelfBundler(input: {
  * holds. So the cause of the 4100 is still open.
  *
  * What remains true is why this function exists: an MSCA must have code before
- * it can execute. The redeem path deploys lazily via initCode on its first
- * operation, which works but puts the deployment inside the first renewal a
- * subscriber is waiting on, with the extra verification gas that implies.
- * Deploying ahead of time keeps that cost out of a live charge, and on Monad
- * the delegate MSCA is counterfactual, so its first redeem there carries it.
+ * it can execute. Both redeem paths call this first, so a new chain needs no
+ * preparation; running it ahead of time only spares the first payer the wait.
  */
 export async function ensureDelegateMscaDeployed(input: {
   chainId: number;

@@ -15,7 +15,7 @@ import { supportedSourceChains } from "../lib/gateway/chains";
 import { getDelegateAddress, decodePeriodTransferTerms, delegationIdentity, mandateCovers } from "../lib/chain/delegation";
 import { settlementIsSeparate } from "../lib/chain/signers";
 import { INTERVAL_SECONDS } from "../lib/checkout/complete";
-import { executeCrossChainActivation } from "../lib/checkout/cctp-activate";
+import { enqueue, wakeJobs } from "../lib/jobs/queue";
 import { resolveCheckoutCustomer, verifyEmailToken, lookupCustomerByWallet } from "../lib/checkout/identity";
 import { topUpForUpgrade } from "../lib/gas-topup";
 import {
@@ -398,25 +398,27 @@ delegationRouter.post("/internal/checkout/:session_id/cross-chain/activate", asy
       return err(res, "Verify your email before paying.", 403);
     }
 
-    const sweep = await prisma.sweep.create({
-      data: {
-        sweepId: ids.sweep(),
-        sessionId: session.id,
-        walletAddress: d.wallet_address.toLowerCase(),
-        status: "depositing",
-        totalAmount: session.plan.amount,
-        priceAmount: session.plan.amount,
-        // Both from the customer just resolved against the OTP proof, so the
-        // detached run below never has to guess who is paying.
-        subscriberEmail: customer.email,
-        customerId: customer.customerDbId,
-      },
+    const sweep = await prisma.$transaction(async (tx) => {
+      const sweep = await tx.sweep.create({
+        data: {
+          sweepId: ids.sweep(),
+          sessionId: session.id,
+          walletAddress: d.wallet_address.toLowerCase(),
+          status: "depositing",
+          totalAmount: session.plan.amount,
+          priceAmount: session.plan.amount,
+          // Both from the customer just resolved against the OTP proof, so the
+          // detached run below never has to guess who is paying.
+          subscriberEmail: customer.email,
+          customerId: customer.customerDbId,
+        },
+      });
+      await enqueue(tx, "checkout.activate", { sweepDbId: sweep.id }, `activate:${sweep.id}`);
+      return sweep;
     });
 
-    // Detached — the checkout UI polls GET /checkout/:id/sweep/:sweep_id.
-    executeCrossChainActivation(sweep.id).catch((e) =>
-      console.error("[cross-chain/activate] detached run crashed:", e)
-    );
+    // Run by a job — the checkout UI polls GET /checkout/:id/sweep/:sweep_id.
+    wakeJobs();
 
     return ok(res, { sweep_id: sweep.sweepId, status: "depositing" });
   } catch (e) {
