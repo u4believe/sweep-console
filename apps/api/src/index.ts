@@ -286,7 +286,7 @@ async function start() {
     }
   }
   const server = app.listen(PORT, () => {
-    console.log(`[api] Sweep Console API running on port ${PORT}`);
+    console.log(`[api] Sweep Console API running on port ${PORT} (node ${process.version})`);
     // Whether upgrade gas is covered, and the gas wallet's balances. Async and
     // never fatal: it reads four chains, and a slow RPC must not delay boot.
     void logGasTopUpStatus();

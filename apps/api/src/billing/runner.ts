@@ -7,7 +7,7 @@ import "dotenv/config";
 import { startBillingEngine } from "./scheduler";
 import { queuesFor, startJobWorker } from "../lib/jobs/worker";
 
-console.log("[billing-runner] Starting Sweep Console billing engine (standalone)...");
+console.log(`[billing-runner] Starting Sweep Console billing engine (standalone, node ${process.version})...`);
 startBillingEngine();
 
 // Set JOB_QUEUES on this service to have it collect charges and send webhooks
