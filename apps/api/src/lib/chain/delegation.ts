@@ -286,7 +286,6 @@ async function redeemCalls(
   const executionCallDatas = calls.map(packCall);
   const contexts = calls.map(() => context);
   const modes = calls.map(() => SINGLE_DEFAULT_MODE);
-  const executionCallData = executionCallDatas[0]!;
 
   /**
    * A grant naming one of our MSCAs is redeemed by submitting a UserOperation
@@ -343,10 +342,14 @@ async function redeemCalls(
         address: delegationManager,
         abi: DELEGATION_MANAGER_ABI,
         functionName: "redeemDelegations",
-        args: [[context], [SINGLE_DEFAULT_MODE], [executionCallData]],
+        // What is actually sent. This measured the first call alone, while a
+        // settlement makes two (the fee and the creator's share), so the
+        // transaction paid both and then ran out of gas and undid them.
+        args: [contexts, modes, executionCallDatas],
         account,
       }),
-    600_000n
+    // Roughly 450k for a two-transfer settlement, measured.
+    800_000n
   );
   const txHash = await submitTransaction({
     publicClient,

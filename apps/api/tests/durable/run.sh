@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Payment durability tests: a throwaway Postgres and a local chain, nothing real.
 #   pnpm --filter @sweep/api test:durable
+#   ONLY="two tabs" pnpm --filter @sweep/api test:durable   (names containing it)
 # Needs docker and anvil (Foundry).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -25,8 +26,8 @@ for _ in $(seq 60); do docker exec "$NAME" pg_isready -U postgres -h 127.0.0.1 >
 npx prisma db push --schema=../web/prisma/schema.prisma --skip-generate >/dev/null
 npx prisma db execute --schema=../web/prisma/schema.prisma --file=../web/prisma/constraints.sql >/dev/null
 # The smart-contract delegate needs the real EntryPoint, so it runs on a fork.
-npx tsx tests/durable/msca.test.ts & MSCA=$!
-status=0
+status=0; MSCA=
+[ -n "${ONLY:-}" ] || { npx tsx tests/durable/msca.test.ts & MSCA=$!; }
 npx tsx tests/durable/durable.test.ts || status=1
-wait $MSCA || status=1
+[ -z "$MSCA" ] || wait $MSCA || status=1
 exit $status

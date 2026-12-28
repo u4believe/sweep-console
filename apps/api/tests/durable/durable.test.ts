@@ -37,6 +37,9 @@ const CREATOR = "0x1111111111111111111111111111111111111111";
 // Counts its calls in slot 0. "Redeemed" means "called" here.
 const COUNTER = "0x600160005401600055600160005260206000f3" as Hex;
 const REVERTS = "0x60006000fd" as Hex;
+// Also counts, and costs more the longer its input: two transfers cost more than
+// one, as on the real contract.
+const COSTLY = "0x6001600054016000553660051c5b8015601d5780805560019003600d565b00" as Hex;
 const RICH = "0x640fffffffff60005260206000f3" as Hex; // every balance is plenty
 
 async function main() {
@@ -101,7 +104,7 @@ async function main() {
         delegationManager: MANAGER, context: "0x01", dependencies: [], ...over,
       },
     });
-  const newCharge = async () => {
+  const newCharge = async (manager: Hex = MANAGER) => {
     const m = await prisma.mandate.create({
       data: {
         mandateId: id("mdt"), merchantId: merchant.id, externalRef: "u", maxAmount: 10_000_000n, periodDuration: MONTH, interval: "monthly",
@@ -109,7 +112,7 @@ async function main() {
         walletAddress: PAYER, chains: ["base"], authorizedAt: new Date(), isTestMode: true,
       },
     });
-    await grant({ sessionId: m.mandateId, mode: "external" });
+    await grant({ sessionId: m.mandateId, mode: "external", delegationManager: manager });
     return prisma.charge.create({
       data: { chargeId: id("chg"), merchantId: merchant.id, mandateId: m.id, amount: 5_000_000n, status: "pending", isTestMode: true },
     });
@@ -130,6 +133,13 @@ async function main() {
     assert.equal(await slot(MANAGER), before + 1);
     assert.equal(await events("charge.succeeded", `charge_id=${c.chargeId}`), 2);
     assert.equal(await prisma.job.count({ where: { dedupeKey: `charge-receipt:${c.id}` } }), 1);
+  });
+  test("a payment is given enough gas for both of its transfers", async () => {
+    const costly = "0x00000000000000000000000000000000000d31e7";
+    await chain.setCode({ address: costly, bytecode: COSTLY });
+    const c = await newCharge(costly);
+    await executeCharge(c.id);
+    assert.equal((await charge(c.id)).status, "succeeded");
   });
   test("connection lost AFTER the node took it: resumed, not repeated, never 'failed'", async () => {
     const c = await newCharge(); const before = await slot(MANAGER);
@@ -314,7 +324,9 @@ async function main() {
 
   let failed = 0;
   const quiet = { ...console };
-  for (const [name, fn] of tests) {
+  const only = process.env.ONLY;
+  const chosen = tests.filter(([t]) => !only || t.includes(only));
+  for (const [name, fn] of chosen) {
     const said: string[] = [];
     for (const k of ["log", "warn", "error"] as const) console[k] = (...a: unknown[]) => void said.push(a.map(String).join(" ").slice(0, 400));
     try {
@@ -324,7 +336,7 @@ async function main() {
     }
     fault = "none";
   }
-  console.log(`\n${tests.length - failed}/${tests.length} passed`);
+  console.log(`\n${chosen.length - failed}/${chosen.length} passed`);
   process.exit(failed ? 1 : 0);
 }
 main().catch((e) => { console.error(e); process.exit(1); });
