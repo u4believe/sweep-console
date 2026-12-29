@@ -164,9 +164,15 @@ async function requiredWei(source: SourceChain): Promise<bigint> {
   // Whichever is higher: what the chain charges, or what MetaMask will ask.
   const mm = await metaMaskMaxFee(source.chain.id);
   const maxFee = mm !== null && mm > nodeMaxFee ? mm : nodeMaxFee;
+  // Sent whole, this was ~8x what MetaMask asked for on Base and more elsewhere
+  // (measured on the 2026-12-29 live upgrades: 68,646 gas at its own fee), and
+  // whatever is not spent stays in the payer's wallet. Divided by 2.5, Base, the
+  // tightest, still gets 3x what it needs.
+  //
   // 25% headroom on top of the wallet's own worst case: a fee that moves
   // between our estimate and the prompt must not leave the payer short.
-  return (units * maxFee * 125n) / 100n + (L1_FEE_BUFFER[source.key] ?? 0n);
+  const generous = (units * maxFee * 125n) / 100n + (L1_FEE_BUFFER[source.key] ?? 0n);
+  return (generous * 10n) / 25n;
 }
 
 /** The address's largest USDC balance on any one supported chain, in micro-USDC. */
