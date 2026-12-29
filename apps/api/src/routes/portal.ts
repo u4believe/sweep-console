@@ -7,7 +7,7 @@ import type { Prisma } from "@prisma/client";
 import { WALLET_SELECT, walletFor, walletWrite } from "../lib/merchant-wallet";
 import { newMove, moveTypedData, signedByHolder, type Move, type MoveResult } from "../lib/earlier-wallet";
 import { runAndWait } from "../lib/jobs/queue";
-import { createCircleTypedDataChallenge, circleBlockchain, circleBlockchains, circleUserIdForType, creatorAccountType, usdcOnSettlementChain, readCreatorWalletChains, formatUsdc, parseUsdc } from "../lib/circle";
+import { circleSigningChain, createCircleTypedDataChallenge, circleBlockchain, circleBlockchains, circleUserIdForType, creatorAccountType, usdcOnSettlementChain, readCreatorWalletChains, formatUsdc, parseUsdc } from "../lib/circle";
 import { directSettlementEnabled } from "../lib/chain/direct-settlement";
 import {
   destinations as nearDestinations,
@@ -2713,15 +2713,15 @@ portalRouter.post("/wallet/circle/use-current", stepUpForWalletChange, async (re
 //
 // Empty an earlier wallet Circle cannot send from, into the current one. The
 // first route has the creator sign with their PIN; the second submits it.
-// Registering the wallet on the chain was tried: Circle took the PIN and the
-// old address still did not appear there.
+// If the wallet can't sign yet, the first route prepares it instead (step
+// "prepare"), and is called again afterwards.
 async function findMove(dbId: string, address: string, blockchain: string) {
   const multi = await readCreatorWalletChains(dbId);
   if (!multi.ok) return { refusal: { message: "We couldn't reach your wallet just now. Try again shortly.", status: 503, code: "wallet_unavailable" } };
   const from = multi.earlier.find((e) => e.address.toLowerCase() === address.toLowerCase() && e.blockchain === blockchain);
   const to = multi.chains.find((c) => c.blockchain === blockchain);
   const source = supportedSourceChains().find((c) => c.circle === blockchain);
-  if (!from || !to || !source || from.accountType?.toUpperCase() === "SCA") {
+  if (!from || !to || !source) {
     return { refusal: { message: "That wallet isn't one of yours, or it's empty.", status: 404, code: "wallet_not_found" } };
   }
   return { from, to, source };
@@ -2734,18 +2734,46 @@ portalRouter.post("/wallet/circle/earlier/move", requireStepUp("payout.withdraw"
   try {
     const f = await findMove(dbId, parsed.data.address, parsed.data.blockchain);
     if ("refusal" in f) return err(res, f.refusal!.message, f.refusal!.status, f.refusal!.code);
+    const { sign } = f.from;
+    if (sign.state === "none") {
+      return err(res, "We can't move this one from here. Your money is safe. Please contact support.", 409, "cannot_sign");
+    }
+    if (sign.state === "prepare") {
+      const token = await getCircleUserToken(dbId);
+      const made = await createCircleWalletForExistingUser(token.userToken, [circleSigningChain()], "EOA");
+      console.log(`[portal/wallet/earlier] ${dbId} preparing ${f.from.address} to sign on ${circleSigningChain()}`);
+      return ok(res, {
+        data: { step: "prepare", ...token, challengeId: made.challengeId, appId: process.env.NEXT_PUBLIC_CIRCLE_APP_ID },
+      });
+    }
     const move = newMove(f.source.chain.id, f.from.address, f.to.address, f.from.usdc);
     const { userToken, encryptionKey } = await getCircleUserToken(dbId);
     const { challengeId } = await createCircleTypedDataChallenge(
       userToken,
-      f.from.signWalletId,
+      sign.walletId,
       await moveTypedData(f.source, move),
       `Move ${formatUsdc(f.from.usdc)} USDC to your current wallet`
     );
-    return ok(res, { data: { move, userToken, encryptionKey, challengeId, appId: process.env.NEXT_PUBLIC_CIRCLE_APP_ID } });
+    return ok(res, { data: { step: "sign", move, userToken, encryptionKey, challengeId, appId: process.env.NEXT_PUBLIC_CIRCLE_APP_ID } });
   } catch (e) {
     return serverError(res, "portal/wallet/circle/earlier/move", e, "We couldn't start that transfer. No money moved.");
   }
+});
+
+// The browser learns only that the PIN step failed. Circle keeps the reason on
+// the challenge, so it is read here, for the log.
+portalRouter.post("/wallet/circle/earlier/failed", async (req, res) => {
+  const dbId = (req as PortalRequest).merchantDbId;
+  const parsed = z.object({ challengeId: z.string().uuid(), code: z.number().optional() }).safeParse(req.body);
+  if (!parsed.success) return err(res, "Invalid request.", 400);
+  try {
+    const { userToken } = await getCircleUserToken(dbId);
+    const { challenge } = await getCircleChallengeStatus(userToken, parsed.data.challengeId);
+    console.error(`[portal/wallet/earlier] ${dbId} Circle failed a challenge (sdk code ${parsed.data.code ?? "none"}): ${JSON.stringify(challenge)}`);
+  } catch (e) {
+    console.error(`[portal/wallet/earlier] ${dbId} challenge ${parsed.data.challengeId} failed (sdk code ${parsed.data.code ?? "none"}), reason unreadable:`, e);
+  }
+  return ok(res, { data: { noted: true } });
 });
 
 const moveSchema = z.object({
@@ -3499,7 +3527,7 @@ portalRouter.get("/wallet/circle/balance", async (req, res) => {
             address: e.address,
             usdcBalance: formatUsdc(e.usdc),
             // Signed by the wallet, sent by us: works where Circle can't send.
-            canMove: e.accountType?.toUpperCase() !== "SCA",
+            move: e.sign.state,
           })),
           // Named so the dashboard can say WHY a chain shows nothing.
           missingChains: multi.missing,

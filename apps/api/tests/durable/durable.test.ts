@@ -387,6 +387,7 @@ async function main() {
     const chainCode = getSourceChain("base").circle;
     let transfer: Record<string, unknown> | undefined;
     // As it was in October: registered on Arc alone, with its money on Base.
+    let evmAt: string | undefined, prepared: Record<string, unknown> | undefined;
     let oldRegistered = false, toSign: Record<string, unknown> | undefined;
     const usdcToken = { token: { id: "tok", name: "USDC", symbol: "USDC", blockchain: chainCode, decimals: 6 }, amount: "1.95", updateDate: "" };
     circle = (path, body) => {
@@ -394,10 +395,12 @@ async function main() {
       if (path.endsWith("/w3s/wallets")) return { wallets: [
         { id: "44444444-4444-4444-8444-444444444444", address: OLD, blockchain: "ARC-TESTNET", state: "LIVE", accountType: "EOA" },
         ...(oldRegistered ? [{ id: oldId, address: OLD, blockchain: chainCode, state: "LIVE", accountType: "EOA" }] : []),
+        ...(evmAt ? [{ id: "55555555-5555-4555-8555-555555555555", address: evmAt, blockchain: "EVM-TESTNET", state: "LIVE", accountType: "EOA" }] : []),
         { id: newId, address: NEW, blockchain: chainCode, state: "LIVE", accountType: "SCA" },
       ] };
       if (path.endsWith(`${oldId}/balances`)) return { tokenBalances: [usdcToken] };
       if (path.endsWith("/balances")) return { tokenBalances: [] };
+      if (path.endsWith("/user/wallets")) { prepared = body; return { challengeId: "p" }; }
       if (path.endsWith("/user/sign/typedData")) { toSign = body; return { challengeId: "r" }; }
       if (path.endsWith("/transactions/transfer")) { transfer = body; return { challengeId: "c" }; }
       return null;
@@ -423,9 +426,16 @@ async function main() {
       assert.deepEqual(before.map((e: any) => [e.address, e.blockchain, e.walletId]), [[OLD, chainCode, null]]);
       assert.equal(before[0].usdcBalance, "1.95", "read from the chain");
       assert.equal((await call("POST", "earlier/move", { address: PAYER, blockchain: chainCode })).status, 404);
-      assert.equal(toSign, undefined);
+      assert.deepEqual([before[0].move, prepared, toSign], ["prepare", undefined, undefined]);
+      assert.equal((await call("POST", "earlier/move", { address: OLD, blockchain: chainCode })).json.data.step, "prepare");
+      assert.deepEqual([prepared!.blockchains, prepared!.accountType, toSign], [["EVM-TESTNET"], "EOA", undefined]);
+      // Circle put it at some other address: stop, and make no more wallets.
+      evmAt = PAYER; prepared = undefined;
+      assert.equal((await call("POST", "earlier/move", { address: OLD, blockchain: chainCode })).json.error.code, "cannot_sign");
+      assert.equal(prepared, undefined);
+      evmAt = OLD;
       const { move } = (await call("POST", "earlier/move", { address: OLD, blockchain: chainCode })).json.data;
-      assert.equal(toSign!.walletId, "44444444-4444-4444-8444-444444444444");
+      assert.equal(toSign!.walletId, "55555555-5555-4555-8555-555555555555");
       assert.deepEqual([move.to, move.value], [(await import("viem")).getAddress(NEW), "1950000"]);
       const signature = await holder.signTypedData(JSON.parse(toSign!.data as string));
       const submit = (m2: object, sig: string) => call("POST", "earlier/submit", { move: { ...move, ...m2 }, signature: sig, blockchain: chainCode });
@@ -449,7 +459,7 @@ async function main() {
 
       const seen = (await call("GET", "balance?refresh=1")).json.data;
       assert.deepEqual([seen.usdcBalance, seen.address, seen.payoutAddress], ["0", NEW, OLD]);
-      assert.deepEqual(seen.earlierWallets, [{ blockchain: chainCode, walletId: oldId, address: OLD, usdcBalance: "1.95", canMove: true }]);
+      assert.deepEqual(seen.earlierWallets, [{ blockchain: chainCode, walletId: oldId, address: OLD, usdcBalance: "1.95", move: "ready" }]);
 
       const to = "0x00000000000000000000000000000000000de57a";
       assert.equal((await call("POST", "withdraw", { destinationAddress: to, amount: "1.95", walletId: "33333333-3333-4333-8333-333333333333" })).status, 404);

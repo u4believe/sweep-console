@@ -53,8 +53,8 @@ interface EarlierWallet {
   walletId: string | null;
   address: string;
   usdcBalance: string;
-  /** It can sign its balance over to the current wallet, with no fee to pay. */
-  canMove: boolean;
+  /** Whether it can sign its balance over to the current wallet, free of fees. */
+  move: "ready" | "prepare" | "none";
 }
 
 const short = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`;
@@ -246,20 +246,37 @@ export function WithdrawSection({
         await throwApiError(res, "Couldn't start that transfer");
       }
       const d = ((await res.json()) as {
-        data: { move: unknown; userToken: string; encryptionKey: string; challengeId: string; appId?: string };
+        data: { step: "prepare" | "sign"; move?: unknown; userToken: string; encryptionKey: string; challengeId: string; appId?: string };
       }).data;
       const { W3SSdk } = await loadCircleSdk();
       const sdk = new W3SSdk();
       sdk.setAppSettings({ appId: import.meta.env.VITE_CIRCLE_APP_ID ?? d.appId ?? "" });
       sdk.setAuthentication({ userToken: d.userToken, encryptionKey: d.encryptionKey });
-      const signature = await new Promise<string>((resolve, reject) =>
+      const signature = await new Promise<string | undefined>((resolve, reject) =>
         sdk.execute(d.challengeId, (err, result) => {
-          const signed = (result as { data?: { signature?: string } } | undefined)?.data?.signature;
-          if (err) reject(new Error(`${err.message ?? "The PIN step was cancelled"}. No money moved.`));
-          else if (signed) resolve(signed);
-          else reject(new Error("Your wallet didn't return a signature. No money moved."));
+          if (err) {
+            // Only the server can read why; it goes in its log.
+            void post("failed", { challengeId: d.challengeId, code: err.code }).catch(() => undefined);
+            reject(new Error("Your wallet didn't approve that. No money moved."));
+          } else resolve((result as { data?: { signature?: string } } | undefined)?.data?.signature);
         })
       );
+      if (d.step === "prepare") {
+        setSwitchNote("Checking your wallet…");
+        // Circle creates it just after accepting the PIN.
+        for (let i = 0; i < 6; i++) {
+          await new Promise((r) => setTimeout(r, 3000));
+          const now = (await loadBalance(true))?.earlierWallets?.find(
+            (w) => w.address === e.address && w.blockchain === e.blockchain
+          );
+          if (now?.move === "ready") return setSwitchNote("Ready. Press the button again to move your money.");
+          if (now?.move === "none") {
+            return setSwitchNote("We can't move this one from here. Your money is safe. Please contact support.");
+          }
+        }
+        return setSwitchNote("It isn't ready yet. Press Refresh in a minute, and don't try again until then.");
+      }
+      if (!signature) throw new Error("Your wallet didn't return a signature. No money moved.");
       setSwitchNote("Signed. Sending it now…");
       const sent = await post("submit", { move: d.move, signature, blockchain: e.blockchain });
       if (!sent.ok) await throwApiError(sent, "Couldn't send that transfer");
@@ -552,20 +569,20 @@ export function WithdrawSection({
                 <strong style={{ fontWeight: 600 }}>{parseFloat(e.usdcBalance).toFixed(2)} USDC</strong> is in your
                 earlier wallet {short(e.address)} on {chainLabel(e.blockchain)}.
               </span>
-              {(e.canMove || e.walletId) && <button
+              {(e.move !== "none" || e.walletId) && <button
                 type="button"
                 className="btn btn-secondary"
                 style={{ padding: "6px 12px", fontSize: 12 }}
                 disabled={moving}
                 onClick={() => {
-                  if (e.canMove) return void moveEarlier(e);
+                  if (e.move !== "none") return void moveEarlier(e);
                   setEarlier(e);
                   setAmount(e.usdcBalance);
                   // Their own current wallet is where most people want it.
                   setDest(balance?.address ?? "");
                 }}
               >
-                {!e.canMove ? "Withdraw it" : moving ? "Moving…" : "Move it to this wallet"}
+                {e.move === "none" ? "Withdraw it" : moving ? "Working…" : e.move === "prepare" ? "Get it ready to move" : "Move it to this wallet"}
               </button>}
             </div>
           ))}

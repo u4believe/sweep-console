@@ -210,7 +210,8 @@ export async function createCircleWalletChallenge(
  */
 export async function createCircleWalletForExistingUser(
   userToken: string,
-  blockchains?: string[]
+  blockchains?: string[],
+  accountType: "EOA" | "SCA" = creatorAccountType()
 ): Promise<{ challengeId: string }> {
   const { randomUUID } = await import("crypto");
   return circlePost<{ challengeId: string }>(
@@ -220,7 +221,7 @@ export async function createCircleWalletForExistingUser(
       blockchains: blockchains?.length ? blockchains : circleBlockchains(),
       // One wallet PER BLOCKCHAIN named, not one wallet in total — Circle
       // returns a record per chain, all sharing the account's single address.
-      accountType: creatorAccountType(),
+      accountType,
       count: 1,
     },
     userToken
@@ -394,6 +395,9 @@ export async function createCircleTransferChallenge(
   );
 }
 
+/** Circle's code for a wallet that only signs, for any EVM chain. */
+export const circleSigningChain = (): string => (isMainnet() ? "EVM" : "EVM-TESTNET");
+
 /** Ask the creator to sign EIP-712 data with their PIN. The SDK gets the signature. */
 export async function createCircleTypedDataChallenge(
   userToken: string,
@@ -530,8 +534,11 @@ export async function readCreatorWalletChains(merchantDbId: string): Promise<
         blockchain: string;
         /** Null when the wallet is not registered on this chain. */
         walletId: string | null;
-        /** A record of the same address on some chain, to sign with. */
-        signWalletId: string;
+        /**
+         * How it can sign its balance over. "prepare": it first needs Circle's
+         * general EVM wallet, which signs for any chain. "none": it can't.
+         */
+        sign: { state: "ready"; walletId: string } | { state: "prepare" } | { state: "none" };
         address: string;
         accountType: string | null;
         usdc: bigint;
@@ -644,6 +651,18 @@ export async function readCreatorWalletChains(merchantDbId: string): Promise<
   }
   // With no current wallet these are not "earlier": add-chains extends them.
   const byAddress = chains.length > 0 ? new Map(others.map((w) => [w.address.toLowerCase(), w])) : new Map<string, CircleWallet>();
+  // A wallet registered on Arc alone would not sign for Base: Circle took the
+  // PIN and failed the challenge. Its chain-neutral "EVM" wallet is for that.
+  // New wallets take the next free slot PER CHAIN, which is why asking for Base
+  // gave other addresses, so there is one try: if the EVM slot did not land on
+  // the old address, asking again only makes more empty wallets.
+  const evm = wallets.filter((w) => w.state === "LIVE" && w.blockchain?.toUpperCase() === circleSigningChain());
+  const signFor = (w: CircleWallet, here?: CircleWallet) => {
+    if (w.accountType?.toUpperCase() === "SCA") return { state: "none" as const };
+    const signer = here ?? evm.find((e) => e.address.toLowerCase() === w.address.toLowerCase());
+    if (signer) return { state: "ready" as const, walletId: signer.id };
+    return { state: evm.length > 0 ? ("none" as const) : ("prepare" as const) };
+  };
   const found = await Promise.all(
     [...byAddress.values()].flatMap((w) =>
       supportedSourceChains().map(async (src) => {
@@ -669,7 +688,7 @@ export async function readCreatorWalletChains(merchantDbId: string): Promise<
         return {
           blockchain: src.circle,
           walletId: here?.id ?? null,
-          signWalletId: w.id,
+          sign: signFor(w, here),
           address: w.address,
           accountType: w.accountType ?? null,
           usdc,
