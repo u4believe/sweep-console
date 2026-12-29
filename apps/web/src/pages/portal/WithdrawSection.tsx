@@ -40,7 +40,23 @@ interface BalanceData {
   missingChains?: string[];
   /** Registered chains Circle could not be asked about just now. */
   unreadChains?: string[];
+  /** The wallet shown here, and the one payments are sent to. Usually the same. */
+  address?: string | null;
+  payoutAddress?: string | null;
+  /** Older wallets of this account that still hold USDC. */
+  earlierWallets?: EarlierWallet[];
 }
+
+interface EarlierWallet {
+  blockchain: string;
+  walletId: string;
+  address: string;
+  usdcBalance: string;
+  /** Not a smart account, so its transfer fee isn't sponsored. */
+  needsGas: boolean;
+}
+
+const short = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`;
 
 /** Human names for Circle's codes; unknown codes show as themselves. */
 const CHAIN_LABEL: Record<string, string> = {
@@ -203,6 +219,33 @@ export function WithdrawSection({
     }
   }
 
+  /** Set while emptying an earlier wallet instead of the current one. */
+  const [earlier, setEarlier] = useState<EarlierWallet | null>(null);
+  const [switching, setSwitching] = useState(false);
+  const [switchNote, setSwitchNote] = useState("");
+  const paidElsewhere =
+    !!balance?.address &&
+    !!balance.payoutAddress &&
+    balance.address.toLowerCase() !== balance.payoutAddress.toLowerCase();
+
+  async function useCurrentWallet() {
+    setSwitching(true);
+    setSwitchNote("");
+    try {
+      const res = await apiFetch(`/portal/wallet/circle/use-current`, { method: "POST" });
+      if (!res.ok) {
+        if (await wasCancelled(res)) return;
+        await throwApiError(res, "Couldn't change your payout wallet");
+      }
+      await loadBalance(true);
+      setSwitchNote("Done. New payments will go to this wallet.");
+    } catch (e) {
+      setSwitchNote(e instanceof Error ? e.message : "Couldn't change your payout wallet");
+    } finally {
+      setSwitching(false);
+    }
+  }
+
   function loadBalance(force = false) {
     const url = `${API_URL}/portal/wallet/circle/balance${force ? "?refresh=1" : ""}`;
     return fetch(url, { credentials: "include" })
@@ -255,7 +298,11 @@ export function WithdrawSection({
         body: JSON.stringify({
           destinationAddress: dest,
           amount,
-          ...(balance?.chains?.length && chain ? { blockchain: chain } : {}),
+          ...(earlier
+            ? { walletId: earlier.walletId }
+            : balance?.chains?.length && chain
+              ? { blockchain: chain }
+              : {}),
         }),
       });
       if (!res.ok) {
@@ -281,6 +328,7 @@ export function WithdrawSection({
         setOutcome({ kind: "success" });
         setDest("");
         setAmount("");
+        setEarlier(null);
         // Refresh balance after a short delay
         setTimeout(() => {
           fetch(`${API_URL}/portal/wallet/circle/balance`, { credentials: "include" })
@@ -431,6 +479,56 @@ export function WithdrawSection({
         </button>
       </div>
 
+      {(paidElsewhere || switchNote || (balance?.earlierWallets?.length ?? 0) > 0) && (
+        <div
+          className="mb-5"
+          style={{
+            fontSize: 13, padding: "14px 16px", borderRadius: "var(--radius-md)",
+            background: "var(--color-surface)", border: "1px solid var(--color-neutral-300)",
+          }}
+        >
+          {balance?.earlierWallets?.map((e) => (
+            <div key={e.walletId} className="mb-3 flex flex-wrap items-center gap-3">
+              <span>
+                <strong style={{ fontWeight: 600 }}>{parseFloat(e.usdcBalance).toFixed(2)} USDC</strong> is in your
+                earlier wallet {short(e.address)} on {chainLabel(e.blockchain)}.
+              </span>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                style={{ padding: "6px 12px", fontSize: 12 }}
+                onClick={() => {
+                  setEarlier(e);
+                  setAmount(e.usdcBalance);
+                  // Their own current wallet is where most people want it.
+                  setDest(balance.address ?? "");
+                }}
+              >
+                Withdraw it
+              </button>
+            </div>
+          ))}
+          {paidElsewhere && (
+            <>
+              <p className="m-0 mb-2">
+                New payments still go to your earlier wallet {short(balance!.payoutAddress!)}, not to the one shown here
+                ({short(balance!.address!)}).
+              </p>
+              <button
+                type="button"
+                className="btn btn-primary"
+                style={{ padding: "7px 12px", fontSize: 12 }}
+                onClick={() => void useCurrentWallet()}
+                disabled={switching}
+              >
+                {switching ? "Changing…" : "Send new payments to this wallet"}
+              </button>
+            </>
+          )}
+          {switchNote && <p className="m-0 mt-2" style={{ fontWeight: 600 }}>{switchNote}</p>}
+        </div>
+      )}
+
       {outcome?.kind === "success" && (
         <p className="tag tag-outline mb-4" style={{ padding: "8px 12px" }}>
           Transfer submitted — it may take a few minutes to confirm on-chain.
@@ -446,7 +544,26 @@ export function WithdrawSection({
             nothing to pick and should not be asked. "Select…" stays selected
             until the creator chooses, so a mis-send needs a decision rather
             than a missed glance. */}
-        {(balance?.chains?.length ?? 0) > 1 && (
+        {earlier && (
+          <p className="m-0" style={{ fontSize: 13 }}>
+            Withdrawing from your earlier wallet {short(earlier.address)} on {chainLabel(earlier.blockchain)}.{" "}
+            <button
+              type="button"
+              onClick={() => { setEarlier(null); setAmount(""); setDest(""); }}
+              style={{ font: "inherit", background: "none", border: "none", padding: 0, color: "var(--color-accent)", cursor: "pointer" }}
+            >
+              Cancel
+            </button>
+            {earlier.needsGas && (
+              <span style={{ display: "block", marginTop: 6, color: "var(--color-accent-700)" }}>
+                We can't cover the network fee for this older wallet. First send about{" "}
+                {earlier.blockchain === "MONAD" ? "0.05 MON" : "0.00005 ETH"} on {chainLabel(earlier.blockchain)} to{" "}
+                <span style={{ fontFamily: "ui-monospace, Menlo, monospace", wordBreak: "break-all" }}>{earlier.address}</span>.
+              </span>
+            )}
+          </p>
+        )}
+        {!earlier && (balance?.chains?.length ?? 0) > 1 && (
           <div className="field">
             <label htmlFor="wd-chain">Withdraw from</label>
             <select
@@ -517,8 +634,8 @@ export function WithdrawSection({
           disabled={
             withdrawing ||
             !balance ||
-            parseFloat(balance.usdcBalance) === 0 ||
-            ((balance.chains?.length ?? 0) > 1 && !chain)
+            (!earlier &&
+              (parseFloat(balance.usdcBalance) === 0 || ((balance.chains?.length ?? 0) > 1 && !chain)))
           }
         >
           {withdrawing ? "Awaiting confirmation…" : "Withdraw"}

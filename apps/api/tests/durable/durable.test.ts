@@ -29,6 +29,16 @@ const proxy = http.createServer((req, res) => {
   });
 });
 
+// A stand-in for Circle's API: the test says what it answers.
+let circle: (path: string, body?: Record<string, unknown>) => unknown = () => null;
+const circleServer = http.createServer((req, res) => {
+  let body = "";
+  req.on("data", (c) => (body += c)).on("end", () => {
+    const data = circle(req.url!.split("?")[0]!, body ? JSON.parse(body) : undefined);
+    res.writeHead(data === null ? 404 : 200, { "content-type": "application/json" }).end(JSON.stringify({ data }));
+  });
+});
+
 const KEYS = [
   "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
   "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d",
@@ -49,7 +59,9 @@ const RICH = "0x640fffffffff60005260206000f3" as Hex; // every balance is plenty
 async function main() {
   await new Promise<void>((r) => proxy.listen(0, "127.0.0.1", r));
   const url = `http://127.0.0.1:${(proxy.address() as { port: number }).port}`;
+  await new Promise<void>((r) => circleServer.listen(0, "127.0.0.1", r));
   Object.assign(process.env, {
+    CIRCLE_BASE_URL: `http://127.0.0.1:${(circleServer.address() as { port: number }).port}`, CIRCLE_API_KEY: "test", CIRCLE_ACCOUNT_TYPE: "SCA",
     DELEGATION_RPC_84532: url, RPC_URL_BASE: url, ARC_TESTNET_RPC_URL: url, SUPPORTED_SOURCE_CHAINS: "base",
     PLATFORM_PRIVATE_KEY: KEYS[0], RENEWAL_DELEGATE_PRIVATE_KEY: KEYS[1], EXTERNAL_RELAYER_PRIVATE_KEY: KEYS[0],
     PLATFORM_TREASURY_ADDRESS: "0x2222222222222222222222222222222222222222",
@@ -363,6 +375,60 @@ async function main() {
     await enqueue(prisma, "charge.execute", { chargeDbId: "x" }, "waiting");
     assert.equal(await checkSettlementIsRunning(), 0);
     assert.equal(await checkSettlementIsRunning(new Date(Date.now() + 6 * 60_000)), 1);
+  });
+  test("a payout wallet replaced by a newer one: its money shows, can be withdrawn, and payments can move", async () => {
+    // Circle, as it answered for a real merchant: an older wallet with the money,
+    // a newer smart account without it, both on one chain.
+    const OLD = "0x00000000000000000000000000000000000a11ce", NEW = "0x00000000000000000000000000000000000b0b00";
+    const oldId = "11111111-1111-4111-8111-111111111111", newId = "22222222-2222-4222-8222-222222222222";
+    const chainCode = getSourceChain("base").circle;
+    let transfer: Record<string, unknown> | undefined;
+    const usdcToken = { token: { id: "tok", name: "USDC", symbol: "USDC", blockchain: chainCode, decimals: 6 }, amount: "1.95", updateDate: "" };
+    circle = (path, body) => {
+      if (path.endsWith("/users/token")) return { userToken: "u", encryptionKey: "k" };
+      if (path.endsWith("/w3s/wallets")) return { wallets: [
+        { id: oldId, address: OLD, blockchain: chainCode, state: "LIVE", accountType: "EOA" },
+        { id: newId, address: NEW, blockchain: chainCode, state: "LIVE", accountType: "SCA" },
+      ] };
+      if (path.endsWith(`${oldId}/balances`)) return { tokenBalances: [usdcToken] };
+      if (path.endsWith("/balances")) return { tokenBalances: [] };
+      if (path.endsWith("/transactions/transfer")) { transfer = body; return { challengeId: "c" }; }
+      return null;
+    };
+    const m = await prisma.merchant.create({ data: { merchantId: "w", email: "w@example.test", name: "W", webhookSecret: "s", walletAddress: OLD, walletType: "circle", circleWalletId: oldId } });
+    const express = (await import("express")).default; const cookies = (await import("cookie-parser")).default; const jwt = (await import("jsonwebtoken")).default;
+    const { portalRouter } = await import("../../src/routes/portal");
+    const app = express().use(cookies(), express.json()).use("/portal", portalRouter);
+    const server = await new Promise<http.Server>((r) => { const x = app.listen(0, "127.0.0.1", () => r(x)); });
+    const cookie = `sweep_session=${jwt.sign({ merchantId: "w", dbId: m.id, email: m.email, name: "W" }, "test")}`;
+    const call = async (method: string, path: string, body?: unknown) => {
+      const r = await fetch(`http://127.0.0.1:${(server.address() as { port: number }).port}/portal/wallet/circle/${path}`, { method, headers: { cookie, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+      return { status: r.status, json: (await r.json()) as any };
+    };
+    try {
+      const seen = (await call("GET", "balance?refresh=1")).json.data;
+      assert.deepEqual([seen.usdcBalance, seen.address, seen.payoutAddress], ["0", NEW, OLD]);
+      assert.deepEqual(seen.earlierWallets, [{ blockchain: chainCode, walletId: oldId, address: OLD, usdcBalance: "1.95", needsGas: true }]);
+
+      const to = "0x00000000000000000000000000000000000de57a";
+      assert.equal((await call("POST", "withdraw", { destinationAddress: to, amount: "1.95", walletId: "33333333-3333-4333-8333-333333333333" })).status, 404);
+      assert.equal(transfer, undefined);
+      assert.equal((await call("POST", "withdraw", { destinationAddress: to, amount: "2.00", walletId: oldId })).status, 400);
+      assert.equal((await call("POST", "withdraw", { destinationAddress: to, amount: "1.95", walletId: oldId })).status, 200);
+      assert.deepEqual([transfer!.walletId, transfer!.destinationAddress, transfer!.amounts], [oldId, to, ["1.95"]]);
+
+      const saved = async () => (await prisma.merchant.findUniqueOrThrow({ where: { id: m.id } })).walletAddress;
+      const { encodeAbiParameters, parseAbiParameters, padHex } = await import("viem");
+      const pinnedTo = encodeAbiParameters(
+        parseAbiParameters("(address delegate, address delegator, bytes32 authority, (address enforcer, bytes terms, bytes args)[] caveats, uint256 salt, bytes signature)[]"),
+        [[{ delegate: relayer.address, delegator: PAYER, authority: padHex("0x0"), caveats: [{ enforcer: MANAGER, terms: OLD, args: "0x" }], salt: 0n, signature: "0x" }]]);
+      const g = await grant({ merchantId: m.id, context: pinnedTo, sessionId: "pinned", mode: "external" });
+      const refused = await call("POST", "use-current");
+      assert.deepEqual([refused.status, refused.json.error.code, await saved()], [409, "payout_address_pinned", OLD]);
+      await prisma.renewalDelegation.delete({ where: { id: g.id } });
+      assert.equal((await call("POST", "use-current")).json.data.changed, true);
+      assert.equal(await saved(), NEW);
+    } finally { server.close(); }
   });
   test("webhooks: two workers never send the same delivery, and a failure is retried", async () => {
     await prisma.webhookDelivery.updateMany({ data: { nextRetryAt: null } });

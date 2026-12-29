@@ -2,7 +2,7 @@ import { Router, type Request, type Response, type NextFunction } from "express"
 import { z } from "zod";
 import { createHash, createHmac, randomBytes } from "crypto";
 import { addMinutes } from "date-fns";
-import { verifyMessage } from "viem";
+import { verifyMessage, type Address, type Hex } from "viem";
 import type { Prisma } from "@prisma/client";
 import { WALLET_SELECT, walletFor, walletWrite } from "../lib/merchant-wallet";
 import { circleBlockchain, circleBlockchains, circleUserIdForType, creatorAccountType, usdcOnSettlementChain, readCreatorWalletChains, formatUsdc, parseUsdc } from "../lib/circle";
@@ -37,7 +37,8 @@ import { refusePriceChange, applyPriceChange, type PriceScope } from "../lib/pla
 import { sendPriceChangeNotices } from "../lib/email/price-change";
 import { explorerTxUrl } from "../lib/explorer";
 import { readTreasury } from "../lib/portal/treasury";
-import { isMainnet } from "../lib/gateway/chains";
+import { isMainnet, supportedSourceChains } from "../lib/gateway/chains";
+import { grantPins } from "../lib/chain/settlement-target";
 import { mandatePeriodStart } from "../lib/rail";
 import { belowChargeFloor, chargeFloorRefusal } from "../lib/charge-floor";
 import { isAdminRequest, sessionEmail, isAdminEmail, adminNotificationRecipients } from "../lib/portal/admin";
@@ -2635,6 +2636,77 @@ portalRouter.post(
  * settlements at an address no existing grant allows — every renewal would
  * revert. So this verifies before it writes, and writes nothing if it moved.
  */
+// ─── POST /portal/wallet/circle/use-current ───────────────────────────────────
+//
+// Send payments to the wallet the dashboard shows. A creator who gained a smart
+// account beside an older wallet kept being paid into the older one: that is
+// the address saved here, and confirm-chains rightly never changes it by
+// itself. This is the creator saying to.
+portalRouter.post("/wallet/circle/use-current", stepUpForWalletChange, async (req, res) => {
+  const dbId = (req as PortalRequest).merchantDbId;
+  const { isTestMode } = portalScope(req);
+  try {
+    const merchant = await prisma.merchant.findUniqueOrThrow({
+      where: { id: dbId },
+      select: { ...WALLET_SELECT, email: true, name: true },
+    });
+    const w = walletFor(merchant, isTestMode);
+    if (w.type !== "circle") return err(res, "This account has no Circle payout wallet.", 409, "no_circle_wallet");
+
+    const multi = await readCreatorWalletChains(dbId);
+    if (!multi.ok) {
+      return err(res, "We couldn't reach your wallet just now. Try again shortly.", 503, "wallet_unavailable");
+    }
+    if (!multi.oneAddress || multi.missing.length > 0 || !multi.address) {
+      return err(
+        res,
+        "Your current wallet isn't set up on every network yet, so payments can't go to it. Nothing has changed.",
+        409,
+        "wallet_incomplete"
+      );
+    }
+    const next = multi.address.toLowerCase();
+    if (next === w.address?.toLowerCase()) return ok(res, { data: { address: next, changed: false } });
+
+    // An authorization can name the one address it may pay. Moving the payout
+    // address would make every such customer impossible to charge.
+    const grants = await prisma.renewalDelegation.findMany({
+      where: { merchantId: dbId, status: "active", chainId: { in: supportedSourceChains().map((c) => c.chain.id) } },
+      select: { context: true },
+    });
+    const pinned = w.address ? grants.filter((g) => grantPins(g.context as Hex, w.address as Address)).length : 0;
+    if (pinned > 0) {
+      return err(
+        res,
+        `${pinned} active authorization(s) can only pay your earlier wallet, so changing it would stop those ` +
+          `customers' payments. Nothing has changed. Please contact support.`,
+        409,
+        "payout_address_pinned"
+      );
+    }
+
+    await prisma.merchant.update({
+      where: { id: dbId },
+      data: walletWrite(isTestMode, {
+        address: next,
+        type: "circle",
+        circleWalletId: multi.chains[0]!.walletId,
+        verifiedAt: new Date(),
+      }),
+    });
+    console.log(`[portal/wallet/use-current] ${dbId} payout address ${w.address} -> ${next}`);
+    void sendEmail({
+      to: merchant.email,
+      subject: "Your Sweep Console payout wallet was updated",
+      html: payoutWalletEmailHtml(merchant.name, next),
+      text: `Your Sweep Console payout wallet was set to ${next}. If you did not make this change, reset your password immediately and turn on an authenticator app.`,
+    }).catch((e) => console.warn("[portal/wallet/use-current] notification email failed:", e));
+    return ok(res, { data: { address: next, changed: true } });
+  } catch (e) {
+    return serverError(res, "portal/wallet/circle/use-current", e, "We couldn't change your payout wallet.");
+  }
+});
+
 portalRouter.post("/wallet/circle/confirm-chains", async (req, res) => {
   const dbId = (req as PortalRequest).merchantDbId;
   try {
@@ -3332,6 +3404,18 @@ portalRouter.get("/wallet/circle/balance", async (req, res) => {
             walletId: c.walletId,
             read: c.read,
           })),
+          // Where payments are sent, which is not always the wallet above.
+          payoutAddress: w.address,
+          earlierWallets: multi.earlier
+            .filter((e) => e.usdc > 0n)
+            .map((e) => ({
+              blockchain: e.blockchain,
+              walletId: e.walletId,
+              address: e.address,
+              usdcBalance: formatUsdc(e.usdc),
+              // Only smart accounts are covered by Gas Station.
+              needsGas: e.accountType?.toUpperCase() !== "SCA",
+            })),
           // Named so the dashboard can say WHY a chain shows nothing.
           missingChains: multi.missing,
           unreadChains: unread,
@@ -3520,6 +3604,8 @@ const withdrawSchema = z.object({
    * an error message.
    */
   blockchain: z.string().trim().toUpperCase().optional(),
+  /** One of the creator's earlier wallets, to empty it. Must be theirs. */
+  walletId: z.string().uuid().optional(),
   amount: z
     .string()
     .regex(/^\d+(\.\d+)?$/, "Invalid amount")
@@ -3582,11 +3668,20 @@ portalRouter.post(
          * would move money from somewhere the creator did not choose, on an
          * incomplete picture. Ask instead.
          */
-        const chosen = parsed.data.blockchain
-          ? multi.chains.find((c) => c.blockchain === parsed.data.blockchain)
-          : funded.length === 1 && unread.length === 0
-            ? funded[0]
-            : undefined;
+        const earlier = parsed.data.walletId
+          ? multi.earlier.find((e) => e.walletId === parsed.data.walletId)
+          : undefined;
+        if (parsed.data.walletId && !earlier) {
+          return err(res, "That wallet isn't one of yours.", 404, "wallet_not_found");
+        }
+
+        const chosen = earlier
+          ? { ...earlier, read: true }
+          : parsed.data.blockchain
+            ? multi.chains.find((c) => c.blockchain === parsed.data.blockchain)
+            : funded.length === 1 && unread.length === 0
+              ? funded[0]
+              : undefined;
 
         if (!chosen) {
           if (parsed.data.blockchain) {

@@ -506,6 +506,18 @@ export async function readCreatorWalletChains(merchantDbId: string): Promise<
         usdc: bigint;
         read: boolean;
       }[];
+      /**
+       * Other wallets this creator has on a chain, at another address: the one
+       * from before they moved to a smart account. Not in `chains` or `total`,
+       * which describe the current wallet, but still theirs to empty.
+       */
+      earlier: {
+        blockchain: string;
+        walletId: string;
+        address: string;
+        accountType: string | null;
+        usdc: bigint;
+      }[];
       missing: string[];
       total: bigint;
       oneAddress: boolean;
@@ -593,6 +605,28 @@ export async function readCreatorWalletChains(merchantDbId: string): Promise<
   }
 
   /**
+   * The wallets passed over above. They were passed over silently, and one was
+   * a merchant's saved payout address: its payments kept arriving there while
+   * the dashboard showed zero and offered no way to withdraw them.
+   */
+  const earlier: { blockchain: string; walletId: string; address: string; accountType: string | null; usdc: bigint }[] = [];
+  for (const w of wallets) {
+    const code = (w.blockchain ?? "").toUpperCase();
+    const current = byCode.get(code);
+    if (!want.includes(code) || w.state !== "LIVE" || !current || current.id === w.id) continue;
+    if (current.address.toLowerCase() === w.address.toLowerCase()) continue;
+    const read = await getCircleWalletBalances(w.id);
+    if (!read.ok) {
+      console.warn(`[circle] ${merchantDbId} earlier wallet ${w.address} on ${code} could not be read: ${read.reason}`);
+      continue;
+    }
+    const usdc = read.balances
+      .filter((b) => b.token.symbol === "USDC")
+      .reduce((sum, b) => sum + parseUsdc(b.amount), 0n);
+    earlier.push({ blockchain: code, walletId: w.id, address: w.address, accountType: w.accountType ?? null, usdc });
+  }
+
+  /**
    * Whether every chain really is one address.
    *
    * CONFIRMED with Circle (7 Nov 2026): an SCA has the same address on every
@@ -616,6 +650,7 @@ export async function readCreatorWalletChains(merchantDbId: string): Promise<
     ok: true,
     address: chains[0]?.address ?? wallets[0]?.address ?? null,
     chains,
+    earlier,
     missing: want.filter((c) => !byCode.has(c)),
     total,
     /** True when one address serves every chain — the assumption elsewhere. */
