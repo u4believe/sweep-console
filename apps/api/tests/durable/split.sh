@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# The API with no signing keys, next to a settlement service that has them.
+# Three services: the API, settlement with the signing keys, and events with
+# neither keys nor a renewal schedule.
 # Started by run.sh, with its database and blanked environment. Needs a build.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 [ -f dist/billing/runner.js ] || { echo "FAIL  run: pnpm --filter @sweep/api build"; exit 1; }
-T=$(mktemp -d); A=; W=; trap 'kill $A $W 2>/dev/null; rm -rf "$T"' EXIT
+T=$(mktemp -d); A=; W=; E=; trap 'kill $A $W 2>/dev/null; [ -z "$E" ] || kill -- -$E 2>/dev/null; rm -rf "$T"' EXIT
 K=0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80
 export JWT_SECRET=x PLATFORM_API_SIGNING_SECRET=x APP_URL=http://localhost:3000 DIRECT_SETTLEMENT_ENABLED=true
 export PLATFORM_TREASURY_ADDRESS=0x2222222222222222222222222222222222222222 SUPPORTED_SOURCE_CHAINS=base DELEGATION_RPC_84532=$ANVIL_URL ARC_TESTNET_RPC_URL=$ANVIL_URL
@@ -17,7 +18,11 @@ sql "delete from jobs" >/dev/null
 PLATFORM_PRIVATE_KEY=$K JOB_QUEUES=settlement node dist/billing/runner.js > "$T/w" 2>&1 & W=$!
 for _ in $(seq 40); do grep -q "SIGNER_ADDRESSES=" "$T/w" && break; sleep 0.25; done
 ADDR=$(grep -oE 'SIGNER_ADDRESSES=\S+' "$T/w" | cut -d= -f2-)
-SIGNER_ADDRESSES="$ADDR" JOB_QUEUES=events PORT=18099 node dist/index.js > "$T/a" 2>&1 & A=$!
+SIGNER_ADDRESSES="$ADDR" JOB_QUEUES=none PORT=18099 node dist/index.js > "$T/a" 2>&1 & A=$!
+# As Railway starts it, so the start command is tested too.
+START=$(node -p 'JSON.parse(require("fs").readFileSync("../../railway.json")).deploy.startCommand')
+(cd ../.. && SERVICE=events BILLING_WORKER= exec setsid sh -c "$START") > "$T/e" 2>&1 & E=$!
+for _ in $(seq 40); do grep -q "working events" "$T/e" && break; sleep 0.25; done
 for _ in $(seq 60); do curl -sf localhost:18099/health >/dev/null && break; sleep 0.25; done
 
 ok "split: the API holds no keys" "$(grep -c 'holds no signing keys' "$T/a")" 1
@@ -28,5 +33,7 @@ sql "insert into jobs(id,queue,kind,payload,network,\"dedupeKey\",\"updatedAt\")
 for _ in $(seq 24); do [ "$(sql "select count(*) from jobs where status='done'")" = 2 ] && break; sleep 0.25; done
 ok "split: both queues are worked" "$(sql "select id,status from jobs order by id" | tr '\n' ' ')" "s1|done s2|done "
 ok "split: payments by settlement, not the API" "$(grep -c 'none vanished' "$T/w")/$(grep -c 'none vanished' "$T/a")" "1/0"
-[ $fail = 0 ] || { echo "--- worker"; tail -5 "$T/w"; echo "--- api"; tail -8 "$T/a"; echo "$BODY" | cut -c1-300; }
+ok "split: events works only events, with no renewal schedule" "$(grep -c 'working events on' "$T/e")/$(grep -c 'Cron jobs registered' "$T/e")/$(grep -c 'Cron jobs registered' "$T/w")" "1/0/1"
+ok "split: the API works nothing" "$(grep -c 'works no queues' "$T/a")" 1
+[ $fail = 0 ] || { echo "--- worker"; tail -5 "$T/w"; echo "--- events"; tail -8 "$T/e"; echo "--- api"; tail -8 "$T/a"; echo "$BODY" | cut -c1-300; }
 exit $fail

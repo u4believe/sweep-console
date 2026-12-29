@@ -5,7 +5,7 @@
     "buildCommand": "NODE_ENV=development pnpm install --frozen-lockfile && pnpm --filter @sweep/api db:generate && pnpm --filter @sweep/api db:push && pnpm --filter @sweep/api build"
   },
   "deploy": {
-    "startCommand": "echo \"[boot] BILLING_WORKER=[$BILLING_WORKER]\"; if [ \"$BILLING_WORKER\" = \"true\" ]; then echo '[boot] role=worker (billing)'; pnpm --filter @sweep/api billing:start; else echo '[boot] role=api'; pnpm --filter @sweep/api start; fi",
+    "startCommand": "echo \"[boot] SERVICE=[$SERVICE] BILLING_WORKER=[$BILLING_WORKER]\"; if [ \"$SERVICE\" = \"events\" ]; then echo '[boot] role=events (webhooks and emails)'; pnpm --filter @sweep/api events:start; elif [ \"$BILLING_WORKER\" = \"true\" ]; then echo '[boot] role=worker (billing)'; pnpm --filter @sweep/api billing:start; else echo '[boot] role=api'; pnpm --filter @sweep/api start; fi",
     "restartPolicyType": "ON_FAILURE",
     "restartPolicyMaxRetries": 10
   }

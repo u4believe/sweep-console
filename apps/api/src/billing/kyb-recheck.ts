@@ -18,7 +18,7 @@
 import { prisma, withRetry } from "../lib/prisma";
 import { kybNetwork, recheckCredential, checkGleif, gleifRevocationReason } from "../lib/kyb/concordium";
 import { adminNotificationRecipients } from "../lib/portal/admin";
-import { sendEmail } from "../lib/email";
+import { queueEmail } from "../lib/email/queue";
 
 /** Re-checked at most this often, so a restart does not re-run the batch. */
 const RECHECK_EVERY_MS = 20 * 3600_000;
@@ -75,7 +75,7 @@ export async function recheckKybOnce(now = new Date()): Promise<{ checked: numbe
       );
       const to = adminNotificationRecipients();
       if (to.length) {
-        await sendEmail({
+        await queueEmail({
           to: to.join(", "),
           subject: `Business verification revoked — ${row.merchant.name}`,
           html:

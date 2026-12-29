@@ -30,7 +30,8 @@ import { portalScope } from "../middleware/portalAuth";
 import { prisma, withRetry } from "../lib/prisma";
 import { ids } from "../lib/ids";
 import { ok, created, err, validationError, serverError } from "../lib/response";
-import { sendEmail, payoutWalletEmailHtml, railAccessRequestEmailHtml } from "../lib/email";
+import { queueEmail } from "../lib/email/queue";
+import { payoutWalletEmailHtml, railAccessRequestEmailHtml } from "../lib/email";
 import { verifyPortalSession } from "../middleware/portalAuth";
 import type { PortalRequest } from "../middleware/portalAuth";
 import { closePlanSubscriptions, findSubsToClose } from "../lib/plan-lifecycle";
@@ -1364,7 +1365,7 @@ portalRouter.post("/rail/request", requireStepUp("rail.request"), async (req, re
     if (recipients.length === 0) {
       console.warn(`[portal/rail/request] ${merchant.merchantId} requested the rail but no PLATFORM_ADMIN_EMAILS or SUPPORT_EMAIL is set — no mail sent`);
     } else {
-      await sendEmail({
+      await queueEmail({
         to: recipients.join(", "),
         subject: `Rail access requested — ${merchant.name}`,
         html: railAccessRequestEmailHtml({
@@ -1793,7 +1794,7 @@ portalRouter.post(
         // A withdrawal owes the merchant three things: that it happened, why,
         // and how to contest it. Discovering it from a 403 in their own logs
         // gives them only the first.
-        void sendEmail({
+        void queueEmail({
           to: target.email,
           subject: "Your Sweep Console payment rail access has been withdrawn",
           html: railAccessWithdrawnEmailHtml({
@@ -1811,7 +1812,7 @@ portalRouter.post(
       if (enabled) {
         // The request screen promised an email. Detached — the grant is written,
         // and an operator should not wait on a mail provider to see it land.
-        void sendEmail({
+        void queueEmail({
           to: target.email,
           subject: "Your Sweep Console payment rail is live",
           html: railAccessGrantedEmailHtml({
@@ -2293,7 +2294,7 @@ portalRouter.post("/wallet/external/verify", async (req, res) => {
     });
 
     // Best-effort security notification — a payout-address change moves money
-    sendEmail({
+    queueEmail({
       to: merchant.email,
       subject: "Your Sweep Console payout wallet was updated",
       html: payoutWalletEmailHtml(merchant.name, merchant.pendingWalletAddress),
@@ -2697,7 +2698,7 @@ portalRouter.post("/wallet/circle/use-current", stepUpForWalletChange, async (re
       }),
     });
     console.log(`[portal/wallet/use-current] ${dbId} payout address ${w.address} -> ${next}`);
-    void sendEmail({
+    void queueEmail({
       to: merchant.email,
       subject: "Your Sweep Console payout wallet was updated",
       html: payoutWalletEmailHtml(merchant.name, next),
@@ -4615,7 +4616,7 @@ async function activateLiveFromKyb(dbId: string): Promise<boolean> {
   const recipients = adminNotificationRecipients();
   if (recipients.length && m) {
     const r = kyb.record;
-    await sendEmail({
+    await queueEmail({
       to: recipients.join(", "),
       subject: `Live access activated — ${m.name}`,
       html:

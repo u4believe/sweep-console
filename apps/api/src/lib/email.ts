@@ -11,7 +11,7 @@ import { appOrigin } from "./app-url";
 // `connect ENETUNREACH <ipv6>:587` on SMTP. Prefer IPv4 for all DNS lookups.
 setDefaultResultOrder("ipv4first");
 
-interface SendOptions {
+export interface SendOptions {
   to: string;
   subject: string;
   html: string;

@@ -373,11 +373,44 @@ async function main() {
     assert.equal(await chain.getBalance({ address: late }), 0n);
   });
   test("a settlement service that is down is noticed", async () => {
-    const { checkSettlementIsRunning } = await import("../../src/lib/jobs/watch");
+    const { checkQueueIsMoving } = await import("../../src/lib/jobs/watch");
     await prisma.job.deleteMany();
     await enqueue(prisma, "charge.execute", { chargeDbId: "x" }, "waiting");
-    assert.equal(await checkSettlementIsRunning(), 0);
-    assert.equal(await checkSettlementIsRunning(new Date(Date.now() + 6 * 60_000)), 1);
+    assert.equal(await checkQueueIsMoving("settlement"), 0);
+    assert.equal(await checkQueueIsMoving("settlement", new Date(Date.now() + 6 * 60_000)), 1);
+  });
+  test("events stopping is noticed, late webhooks included", async () => {
+    const { checkQueueIsMoving } = await import("../../src/lib/jobs/watch");
+    await prisma.job.deleteMany({ where: { queue: "events" } });
+    await prisma.webhookDelivery.updateMany({ data: { nextRetryAt: null } });
+    assert.equal(await checkQueueIsMoving("events"), 0);
+    const e = await prisma.webhookEndpoint.findFirstOrThrow();
+    await prisma.webhookDelivery.create({ data: { eventId: id("evt"), endpointId: e.id, eventType: "t.late", payload: {}, nextRetryAt: new Date() } });
+    const { queueEmail } = await import("../../src/lib/email/queue");
+    await queueEmail({ to: "a@example.test", subject: "s", html: "<p>private</p>", text: "private" });
+    assert.equal(await checkQueueIsMoving("events"), 0);
+    assert.equal(await checkQueueIsMoving("events", new Date(Date.now() + 6 * 60_000)), 2);
+  });
+  test("an email waits out a provider outage, and its text is not kept once sent", async () => {
+    await prisma.job.deleteMany({ where: { queue: "events" } });
+    const { queueEmail } = await import("../../src/lib/email/queue");
+    await queueEmail({ to: "a@example.test", subject: "s", html: "<p>private</p>", text: "private" });
+    const real = globalThis.fetch; process.env.RESEND_API_KEY = "x";
+    let up = false; const sent: string[] = [];
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      if (!String(url).includes("api.resend.com")) return real(url, init);
+      if (up) sent.push(JSON.parse(String(init!.body)).text);
+      return new Response("{}", { status: up ? 200 : 503 });
+    }) as typeof fetch;
+    try {
+      await runJob((await claimJobs("events", 5))[0]!);
+      const waiting = await prisma.job.findFirstOrThrow({ where: { kind: "email.send" } });
+      assert.deepEqual([waiting.status, (waiting.payload as { text: string }).text], ["queued", "private"]);
+      up = true; await prisma.job.update({ where: { id: waiting.id }, data: { runAt: new Date() } });
+      await runJob((await claimJobs("events", 5))[0]!);
+      const done = await prisma.job.findUniqueOrThrow({ where: { id: waiting.id } });
+      assert.deepEqual([sent, done.status, done.payload], [["private"], "done", {}]);
+    } finally { globalThis.fetch = real; delete process.env.RESEND_API_KEY; }
   });
   test("a payout wallet replaced by a newer one: its money shows, can be withdrawn, and payments can move", async () => {
     // Circle, as it answered for a real merchant: an older wallet with the money,

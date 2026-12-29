@@ -8,7 +8,7 @@ import {
   type ClaimedJob, type JobQueue,
 } from "./queue";
 import { RetryLater } from "./retry";
-import { checkSettlementIsRunning } from "./watch";
+import { checkQueueIsMoving } from "./watch";
 
 /// Settlement is polled more often: payers wait on some of its work.
 const IDLE_MS: Record<JobQueue, number> = { settlement: 1_000, events: 3_000 };
@@ -40,7 +40,7 @@ export async function runJob(job: ClaimedJob): Promise<void> {
   try {
     const handler = JOB_HANDLERS[job.kind] as ((payload: unknown) => Promise<unknown>) | undefined;
     if (!handler) throw new Error(`no handler for ${job.kind}`);
-    await finishJob(job.id, await handler(job.payload));
+    await finishJob(job.id, await handler(job.payload), job.kind === "email.send");
   } catch (e) {
     const why = e instanceof Error ? e.message : String(e);
     try {
@@ -124,9 +124,9 @@ export function startJobWorker(queues: JobQueue[]): (graceMs: number) => Promise
   // Webhook deliveries are their own queue: the delivery row is the job.
   if (queues.includes("events")) loop((free) => deliverDueWebhooks(free), 10, IDLE_MS.events);
 
-  // Whoever does not settle keeps an eye on whoever does.
-  if (!queues.includes("settlement")) {
-    const watch = setInterval(() => void checkSettlementIsRunning(), 60_000);
+  // Each service keeps an eye on the queue it does not work.
+  for (const other of (["settlement", "events"] as const).filter((q) => !queues.includes(q))) {
+    const watch = setInterval(() => void checkQueueIsMoving(other), 60_000);
     stops.push(() => clearInterval(watch));
   }
 

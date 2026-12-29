@@ -13,7 +13,8 @@
 
 import { formatUnits } from "viem";
 import { prisma } from "./prisma";
-import { sendEmail, planClosedEmailHtml } from "./email";
+import { queueEmail } from "./email/queue";
+import { planClosedEmailHtml } from "./email";
 import { fireWebhook } from "./webhooks/delivery";
 
 export interface ClosingSub {
@@ -77,7 +78,7 @@ export async function closePlanSubscriptions(plan: ClosingPlan, subs: ClosingSub
       sub.isTestMode).catch((e) => console.error(`[plan-lifecycle] webhook failed for ${sub.subscriptionId}:`, e));
 
     if (sub.subscriberEmail) {
-      await sendEmail({
+      await queueEmail({
         to: sub.subscriberEmail,
         subject: `Your ${plan.name} subscription has ended`,
         html: planClosedEmailHtml({

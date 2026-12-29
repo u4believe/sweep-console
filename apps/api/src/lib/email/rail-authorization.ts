@@ -24,7 +24,8 @@
  */
 
 import { prisma } from "../prisma";
-import { sendEmail, railAuthorizationEmailHtml, type RailAuthorizationData } from "../email";
+import { queueEmail } from "./queue";
+import { railAuthorizationEmailHtml, type RailAuthorizationData } from "../email";
 import { manageUrl } from "../email-shell";
 
 const INTERVAL_NOUN: Record<string, string> = {
@@ -94,9 +95,9 @@ export async function sendRailAuthorizationEmail(mandateDbId: string): Promise<v
       manageUrl: manageUrl(),
     };
 
-    console.log(`[rail-auth] sending ${mandate.mandateId} to ${to}`);
+    console.log(`[rail-auth] queueing ${mandate.mandateId} to ${to}`);
 
-    await sendEmail({
+    await queueEmail({
       to,
       subject: `You authorized ${mandate.merchant.name} to charge your wallet`,
       html: railAuthorizationEmailHtml(data),
@@ -110,7 +111,7 @@ export async function sendRailAuthorizationEmail(mandateDbId: string): Promise<v
         `This authorization expires on its own on ${mandate.expiresAt.toISOString().slice(0, 10)}.`,
     });
 
-    console.log(`[rail-auth] sent ${mandate.mandateId} to ${to}`);
+    console.log(`[rail-auth] queued ${mandate.mandateId} to ${to}`);
   } catch (e) {
     // Never propagate: the authorization is signed and on chain either way.
     console.warn("[rail-auth] could not send for", mandateDbId, (e as Error).message);

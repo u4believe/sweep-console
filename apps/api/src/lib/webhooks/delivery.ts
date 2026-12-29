@@ -23,7 +23,7 @@ export type WebhookWriter = {
   webhookDelivery: Pick<AppPrismaClient["webhookDelivery"], "createMany">;
 };
 
-const MAX_ATTEMPTS = 5;
+export const MAX_ATTEMPTS = 5;
 /** How long a delivery belongs to the process that took it. */
 const DELIVERY_LEASE_MS = 2 * 60_000;
 

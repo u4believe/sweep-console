@@ -11,6 +11,7 @@ import { hostname } from "os";
 import { prisma, type AppPrismaClient } from "../prisma";
 import { isMainnet } from "../gateway/chains";
 import type { Move } from "../earlier-wallet";
+import type { SendOptions } from "../email";
 import type { Hex } from "viem";
 
 export type JobQueue = "settlement" | "events";
@@ -42,6 +43,8 @@ export interface JobPayloads {
   };
   /** Submit a signed transfer out of a creator's earlier wallet. They are waiting. */
   "wallet.move": { move: Move; signature: Hex };
+  /** A ready-written email. Never a code or a sign-in link: see lib/email/queue.ts. */
+  "email.send": SendOptions;
   "email.charge_receipt": { chargeDbId: string };
   "email.payment_receipt": { paymentDbId: string };
 }
@@ -53,6 +56,7 @@ const QUEUE_OF: Record<JobKind, JobQueue> = {
   "subscription.retire_prior": "settlement",
   "gas.topup": "settlement",
   "wallet.move": "settlement",
+  "email.send": "events",
   "email.charge_receipt": "events",
   "email.payment_receipt": "events",
 };
@@ -78,7 +82,7 @@ export async function enqueue<K extends JobKind>(
   // createMany + skipDuplicates is ON CONFLICT DO NOTHING. A caught unique
   // violation would not do: in Postgres it aborts the caller's transaction.
   await db.job.createMany({
-    data: [{ queue: QUEUE_OF[kind], kind, payload: payload as Prisma.InputJsonValue, network: jobNetwork(), dedupeKey }],
+    data: [{ queue: QUEUE_OF[kind], kind, payload: payload as unknown as Prisma.InputJsonValue, network: jobNetwork(), dedupeKey }],
     skipDuplicates: true,
   });
 }
@@ -120,10 +124,12 @@ export async function renewLease(id: string): Promise<void> {
   await prisma.job.updateMany({ where: mine(id), data: { lockedUntil: new Date(Date.now() + LEASE_MS) } });
 }
 
-export async function finishJob(id: string, result?: unknown): Promise<void> {
+/** `forget` drops the payload, for work whose payload is someone's message. */
+export async function finishJob(id: string, result?: unknown, forget = false): Promise<void> {
   await prisma.job.updateMany({
     where: mine(id),
     data: { status: "done", finishedAt: new Date(), lockedUntil: null, lockedBy: null, lastError: null,
+      ...(forget ? { payload: {} } : {}),
       ...(result === undefined ? {} : { result: result as Prisma.InputJsonValue }) },
   });
 }

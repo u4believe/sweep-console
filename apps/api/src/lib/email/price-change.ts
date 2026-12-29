@@ -16,7 +16,8 @@
 // changed by the time this runs.
 
 import { prisma } from "../prisma";
-import { sendEmail, priceChangeEmailHtml } from "../email";
+import { queueEmail } from "./queue";
+import { priceChangeEmailHtml } from "../email";
 import { appOrigin } from "../app-url";
 
 const usdc = (v: bigint) => (Number(v) / 1_000_000).toFixed(2);
@@ -84,7 +85,7 @@ export async function sendPriceChangeNotices(n: PriceChangeNotice): Promise<numb
       );
       const needsReauthorization = bestCap < n.newAmount;
 
-      await sendEmail({
+      await queueEmail({
         to,
         subject: needsReauthorization
           ? `Action needed — ${sub.plan.merchant.name} changed the price of ${n.tierName ?? sub.plan.name}`

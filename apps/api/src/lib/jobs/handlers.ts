@@ -6,6 +6,7 @@ import { executeCrossChainActivation } from "../checkout/cctp-activate";
 import { retirePriorActiveSubscriptions } from "../subscriptions/revoke";
 import { topUpForUpgrade } from "../gas-topup";
 import { executeMove } from "../earlier-wallet";
+import { sendEmail } from "../email";
 import { sendPaymentReceipt } from "../email/receipt";
 import { sendRailChargeReceipt } from "../email/rail-receipt";
 import type { JobKind, JobPayloads } from "./queue";
@@ -22,6 +23,7 @@ export const JOB_HANDLERS: { [K in JobKind]: (payload: JobPayloads[K]) => Promis
     return topUpForUpgrade({ ...p, periodAmount: BigInt(p.periodAmount) });
   },
   "wallet.move": (p) => executeMove(p.move, p.signature),
+  "email.send": (p) => sendEmail(p),
   "email.charge_receipt": (p) => sendRailChargeReceipt(p.chargeDbId),
   "email.payment_receipt": (p) => sendPaymentReceipt(p.paymentDbId),
 };

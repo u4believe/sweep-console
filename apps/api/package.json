@@ -9,6 +9,7 @@
     "start": "node dist/index.js",
     "billing:run": "NODE_ENV=development tsx src/billing/runner.ts",
     "billing:start": "node dist/billing/runner.js",
+    "events:start": "node dist/events.js",
     "test:durable": "bash tests/durable/run.sh",
     "db:generate": "prisma generate --schema=../web/prisma/schema.prisma",
     "db:push": "sh scripts/db-push.sh",

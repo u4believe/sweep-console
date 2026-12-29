@@ -189,6 +189,10 @@ export function gasPayerAddress(mode: RelayerMode = "hosted"): Address {
 const KEY_VARIABLES =
   /^(PLATFORM|RENEWAL_DELEGATE|EXTERNAL_RELAYER|SETTLEMENT|GAS_RELAYER|GAS_TOPUP)_PRIVATE_KEY$|^KMS_(PROVIDER|REGION|KEY_\w+)$|^AWS_(ACCESS_KEY_ID|SECRET_ACCESS_KEY|SESSION_TOKEN)$/;
 
+/** The signing-key variables this process carries. */
+export const heldKeyVariables = (): string[] =>
+  Object.keys(process.env).filter((k) => KEY_VARIABLES.test(k) && process.env[k]).sort();
+
 /**
  * Say at start-up what this process can sign as, and what it should not hold.
  *
@@ -216,7 +220,7 @@ export function logSignerSetup(worksSettlement: boolean): void {
     }
     return;
   }
-  const held = Object.keys(process.env).filter((k) => KEY_VARIABLES.test(k) && process.env[k]).sort();
+  const held = heldKeyVariables();
   if (!givenAddresses()) {
     console.warn(
       `[signers] settlement runs elsewhere, but SIGNER_ADDRESSES is not set here. Set it, from the settlement ` +
