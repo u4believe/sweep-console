@@ -5,7 +5,8 @@ function normalizeBaseUrl(raw: string): string {
   return /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
 }
 import { isMainnet } from "./gateway/chains";
-import { supportedSourceChains } from "./gateway/chains";
+import { getSourceClient, supportedSourceChains } from "./gateway/chains";
+import { erc20Abi, type Address } from "viem";
 import { directSettlementEnabled } from "./chain/direct-settlement";
 
 const BASE = normalizeBaseUrl(process.env.CIRCLE_BASE_URL ?? "https://api.circle.com");
@@ -209,7 +210,8 @@ export async function createCircleWalletChallenge(
  */
 export async function createCircleWalletForExistingUser(
   userToken: string,
-  blockchains?: string[]
+  blockchains?: string[],
+  accountType: "EOA" | "SCA" = creatorAccountType()
 ): Promise<{ challengeId: string }> {
   const { randomUUID } = await import("crypto");
   return circlePost<{ challengeId: string }>(
@@ -219,7 +221,7 @@ export async function createCircleWalletForExistingUser(
       blockchains: blockchains?.length ? blockchains : circleBlockchains(),
       // One wallet PER BLOCKCHAIN named, not one wallet in total — Circle
       // returns a record per chain, all sharing the account's single address.
-      accountType: creatorAccountType(),
+      accountType,
       count: 1,
     },
     userToken
@@ -513,7 +515,8 @@ export async function readCreatorWalletChains(merchantDbId: string): Promise<
        */
       earlier: {
         blockchain: string;
-        walletId: string;
+        /** Null until the wallet is registered on this chain. */
+        walletId: string | null;
         address: string;
         accountType: string | null;
         usdc: bigint;
@@ -605,26 +608,60 @@ export async function readCreatorWalletChains(merchantDbId: string): Promise<
   }
 
   /**
-   * The wallets passed over above. They were passed over silently, and one was
-   * a merchant's saved payout address: its payments kept arriving there while
-   * the dashboard showed zero and offered no way to withdraw them.
+   * The creator's other addresses, and any USDC on them.
+   *
+   * One was a merchant's saved payout address: its payments kept arriving there
+   * while the dashboard showed zero. It was made in October, when wallets were
+   * registered on Arc alone, so Circle has no Base wallet for it even though an
+   * EOA's address is the same on every chain and its money is on Base. Hence
+   * the chain itself is asked, not only Circle. No walletId means it has to be
+   * registered on that chain before Circle can send from it.
    */
-  const earlier: { blockchain: string; walletId: string; address: string; accountType: string | null; usdc: bigint }[] = [];
-  for (const w of wallets) {
-    const code = (w.blockchain ?? "").toUpperCase();
-    const current = byCode.get(code);
-    if (!want.includes(code) || w.state !== "LIVE" || !current || current.id === w.id) continue;
-    if (current.address.toLowerCase() === w.address.toLowerCase()) continue;
-    const read = await getCircleWalletBalances(w.id);
-    if (!read.ok) {
-      console.warn(`[circle] ${merchantDbId} earlier wallet ${w.address} on ${code} could not be read: ${read.reason}`);
-      continue;
-    }
-    const usdc = read.balances
-      .filter((b) => b.token.symbol === "USDC")
-      .reduce((sum, b) => sum + parseUsdc(b.amount), 0n);
-    earlier.push({ blockchain: code, walletId: w.id, address: w.address, accountType: w.accountType ?? null, usdc });
+  const current = new Set(chains.map((c) => c.address.toLowerCase()));
+  const others = wallets.filter(
+    (w) => w.state === "LIVE" && /^0x[0-9a-f]{40}$/i.test(w.address) && !current.has(w.address.toLowerCase())
+  );
+  if (others.length > 0) {
+    console.log(
+      `[circle] ${merchantDbId} also has ` +
+        others.map((w) => `${w.accountType ?? "?"} ${w.address} on ${w.blockchain}`).join(", ")
+    );
   }
+  // With no current wallet these are not "earlier": add-chains extends them.
+  const byAddress = chains.length > 0 ? new Map(others.map((w) => [w.address.toLowerCase(), w])) : new Map<string, CircleWallet>();
+  const found = await Promise.all(
+    [...byAddress.values()].flatMap((w) =>
+      supportedSourceChains().map(async (src) => {
+        const here = others.find(
+          (o) => o.address.toLowerCase() === w.address.toLowerCase() && o.blockchain?.toUpperCase() === src.circle
+        );
+        let usdc = 0n;
+        const read = here ? await getCircleWalletBalances(here.id) : null;
+        if (read?.ok) {
+          usdc = read.balances
+            .filter((b) => b.token.symbol === "USDC")
+            .reduce((sum, b) => sum + parseUsdc(b.amount), 0n);
+        }
+        if (usdc === 0n) {
+          try {
+            usdc = await getSourceClient(src).readContract({
+              address: src.usdc, abi: erc20Abi, functionName: "balanceOf", args: [w.address as Address],
+            });
+          } catch (e) {
+            console.warn(`[circle] ${w.address} on ${src.key} could not be read: ${(e as Error).message.split("\n")[0]}`);
+          }
+        }
+        return {
+          blockchain: src.circle,
+          walletId: here?.id ?? null,
+          address: w.address,
+          accountType: w.accountType ?? null,
+          usdc,
+        };
+      })
+    )
+  );
+  const earlier = found.filter((e) => e.usdc > 0n);
 
   /**
    * Whether every chain really is one address.

@@ -2707,6 +2707,39 @@ portalRouter.post("/wallet/circle/use-current", stepUpForWalletChange, async (re
   }
 });
 
+// ─── POST /portal/wallet/circle/earlier/register ──────────────────────────────
+//
+// Register an earlier wallet on the chain its USDC is on, so Circle can send
+// from it. An EOA keeps its address across chains. The payout address is not
+// touched; the balance route shows afterwards whether the address came back.
+portalRouter.post("/wallet/circle/earlier/register", stepUpForWalletChange, async (req, res) => {
+  const dbId = (req as PortalRequest).merchantDbId;
+  const parsed = z.object({ address: z.string(), blockchain: z.string() }).safeParse(req.body);
+  if (!parsed.success) return err(res, "Choose which wallet to set up.", 400);
+  try {
+    const multi = await readCreatorWalletChains(dbId);
+    if (!multi.ok) {
+      return err(res, "We couldn't reach your wallet just now. Try again shortly.", 503, "wallet_unavailable");
+    }
+    const target = multi.earlier.find(
+      (e) =>
+        e.address.toLowerCase() === parsed.data.address.toLowerCase() && e.blockchain === parsed.data.blockchain
+    );
+    if (!target) return err(res, "That wallet isn't one of yours, or it's empty.", 404, "wallet_not_found");
+    if (target.walletId) return ok(res, { data: { alreadyRegistered: true } });
+
+    const type = target.accountType?.toUpperCase() === "SCA" ? "SCA" : "EOA";
+    const { userToken, encryptionKey } = await getCircleUserToken(dbId);
+    const { challengeId } = await createCircleWalletForExistingUser(userToken, [target.blockchain], type);
+    console.log(`[portal/wallet/earlier] ${dbId} registering ${type} ${target.address} on ${target.blockchain}`);
+    return ok(res, {
+      data: { userToken, encryptionKey, challengeId, appId: process.env.NEXT_PUBLIC_CIRCLE_APP_ID },
+    });
+  } catch (e) {
+    return serverError(res, "portal/wallet/circle/earlier/register", e, "We couldn't set up that wallet.");
+  }
+});
+
 portalRouter.post("/wallet/circle/confirm-chains", async (req, res) => {
   const dbId = (req as PortalRequest).merchantDbId;
   try {
@@ -3406,16 +3439,14 @@ portalRouter.get("/wallet/circle/balance", async (req, res) => {
           })),
           // Where payments are sent, which is not always the wallet above.
           payoutAddress: w.address,
-          earlierWallets: multi.earlier
-            .filter((e) => e.usdc > 0n)
-            .map((e) => ({
-              blockchain: e.blockchain,
-              walletId: e.walletId,
-              address: e.address,
-              usdcBalance: formatUsdc(e.usdc),
-              // Only smart accounts are covered by Gas Station.
-              needsGas: e.accountType?.toUpperCase() !== "SCA",
-            })),
+          earlierWallets: multi.earlier.map((e) => ({
+            blockchain: e.blockchain,
+            walletId: e.walletId,
+            address: e.address,
+            usdcBalance: formatUsdc(e.usdc),
+            // Only smart accounts are covered by Gas Station.
+            needsGas: e.accountType?.toUpperCase() !== "SCA",
+          })),
           // Named so the dashboard can say WHY a chain shows nothing.
           missingChains: multi.missing,
           unreadChains: unread,
@@ -3675,8 +3706,8 @@ portalRouter.post(
           return err(res, "That wallet isn't one of yours.", 404, "wallet_not_found");
         }
 
-        const chosen = earlier
-          ? { ...earlier, read: true }
+        const chosen = earlier?.walletId
+          ? { ...earlier, walletId: earlier.walletId, read: true }
           : parsed.data.blockchain
             ? multi.chains.find((c) => c.blockchain === parsed.data.blockchain)
             : funded.length === 1 && unread.length === 0
@@ -3730,6 +3761,14 @@ portalRouter.post(
         }
         const token = chainRead.balances.find((b) => b.token.symbol === "USDC");
         if (!token) {
+          if (earlier) {
+            return err(
+              res,
+              "Your wallet provider hasn't picked up this wallet's balance yet. The money is safe. Try again in a few minutes.",
+              409,
+              "balance_not_indexed"
+            );
+          }
           return err(res, `No USDC on ${chosen.blockchain} to withdraw.`, 404, "no_balance");
         }
 

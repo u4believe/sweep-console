@@ -383,15 +383,19 @@ async function main() {
     const oldId = "11111111-1111-4111-8111-111111111111", newId = "22222222-2222-4222-8222-222222222222";
     const chainCode = getSourceChain("base").circle;
     let transfer: Record<string, unknown> | undefined;
+    // As it was in October: registered on Arc alone, with its money on Base.
+    let oldRegistered = false, registration: Record<string, unknown> | undefined;
     const usdcToken = { token: { id: "tok", name: "USDC", symbol: "USDC", blockchain: chainCode, decimals: 6 }, amount: "1.95", updateDate: "" };
     circle = (path, body) => {
       if (path.endsWith("/users/token")) return { userToken: "u", encryptionKey: "k" };
       if (path.endsWith("/w3s/wallets")) return { wallets: [
-        { id: oldId, address: OLD, blockchain: chainCode, state: "LIVE", accountType: "EOA" },
+        { id: "44444444-4444-4444-8444-444444444444", address: OLD, blockchain: "ARC-TESTNET", state: "LIVE", accountType: "EOA" },
+        ...(oldRegistered ? [{ id: oldId, address: OLD, blockchain: chainCode, state: "LIVE", accountType: "EOA" }] : []),
         { id: newId, address: NEW, blockchain: chainCode, state: "LIVE", accountType: "SCA" },
       ] };
       if (path.endsWith(`${oldId}/balances`)) return { tokenBalances: [usdcToken] };
       if (path.endsWith("/balances")) return { tokenBalances: [] };
+      if (path.endsWith("/user/wallets")) { registration = body; return { challengeId: "r" }; }
       if (path.endsWith("/transactions/transfer")) { transfer = body; return { challengeId: "c" }; }
       return null;
     };
@@ -406,6 +410,15 @@ async function main() {
       return { status: r.status, json: (await r.json()) as any };
     };
     try {
+      const before = (await call("GET", "balance?refresh=1")).json.data.earlierWallets;
+      assert.deepEqual(before.map((e: any) => [e.address, e.blockchain, e.walletId]), [[OLD, chainCode, null]]);
+      assert.ok(Number(before[0].usdcBalance) > 0, "read from the chain");
+      assert.equal((await call("POST", "earlier/register", { address: PAYER, blockchain: chainCode })).status, 404);
+      assert.equal(registration, undefined);
+      assert.equal((await call("POST", "earlier/register", { address: OLD, blockchain: chainCode })).status, 200);
+      assert.deepEqual([registration!.blockchains, registration!.accountType, registration!.count], [[chainCode], "EOA", 1]);
+      oldRegistered = true;
+
       const seen = (await call("GET", "balance?refresh=1")).json.data;
       assert.deepEqual([seen.usdcBalance, seen.address, seen.payoutAddress], ["0", NEW, OLD]);
       assert.deepEqual(seen.earlierWallets, [{ blockchain: chainCode, walletId: oldId, address: OLD, usdcBalance: "1.95", needsGas: true }]);

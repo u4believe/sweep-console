@@ -49,7 +49,8 @@ interface BalanceData {
 
 interface EarlierWallet {
   blockchain: string;
-  walletId: string;
+  /** Null until it is set up on this chain; it can't be withdrawn from before. */
+  walletId: string | null;
   address: string;
   usdcBalance: string;
   /** Not a smart account, so its transfer fee isn't sponsored. */
@@ -223,7 +224,56 @@ export function WithdrawSection({
   const [earlier, setEarlier] = useState<EarlierWallet | null>(null);
   /** Emptied just now. Hidden at once rather than when the chain catches up. */
   const [emptied, setEmptied] = useState<string[]>([]);
-  const earlierWallets = (balance?.earlierWallets ?? []).filter((e) => !emptied.includes(e.walletId));
+  const earlierWallets = (balance?.earlierWallets ?? []).filter(
+    (e) => !emptied.includes(`${e.blockchain}:${e.address}`)
+  );
+  const [settingUp, setSettingUp] = useState(false);
+
+  async function setUpEarlier(e: EarlierWallet) {
+    setSettingUp(true);
+    setSwitchNote("");
+    try {
+      const res = await apiFetch(`/portal/wallet/circle/earlier/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ address: e.address, blockchain: e.blockchain }),
+      });
+      if (!res.ok) {
+        if (await wasCancelled(res)) return;
+        await throwApiError(res, "Couldn't set up that wallet");
+      }
+      const d = ((await res.json()) as {
+        data: { userToken?: string; encryptionKey?: string; challengeId?: string; appId?: string };
+      }).data;
+      if (d.challengeId) {
+        const { W3SSdk } = await loadCircleSdk();
+        const sdk = new W3SSdk();
+        sdk.setAppSettings({ appId: import.meta.env.VITE_CIRCLE_APP_ID ?? d.appId ?? "" });
+        sdk.setAuthentication({ userToken: d.userToken!, encryptionKey: d.encryptionKey! });
+        await new Promise<void>((resolve, reject) =>
+          sdk.execute(d.challengeId!, (err) =>
+            err ? reject(new Error(err.message ?? "The PIN step was cancelled")) : resolve()
+          )
+        );
+      }
+      // Circle creates the wallet just after it accepts the PIN.
+      for (let i = 0; i < 5; i++) {
+        await new Promise((r) => setTimeout(r, 3000));
+        const fresh = await loadBalance(true);
+        const now = fresh?.earlierWallets?.find((w) => w.address === e.address && w.blockchain === e.blockchain);
+        if (now?.walletId) {
+          setSwitchNote("Ready. You can withdraw it now.");
+          return;
+        }
+      }
+      setSwitchNote("It isn't ready yet. Press Refresh in a minute. If nothing changes, contact support. Your money is safe.");
+    } catch (x) {
+      setSwitchNote(x instanceof Error ? x.message : "Couldn't set up that wallet");
+    } finally {
+      setSettingUp(false);
+    }
+  }
+
   const [switching, setSwitching] = useState(false);
   const [switchNote, setSwitchNote] = useState("");
   const paidElsewhere =
@@ -271,8 +321,9 @@ export function WithdrawSection({
           );
         }
         else setBalanceErr(json.error?.message ?? "Failed to fetch balance");
+        return json.data;
       })
-      .catch(() => setBalanceErr("Could not reach the API server"));
+      .catch(() => { setBalanceErr("Could not reach the API server"); return undefined; });
   }
 
   // The saved balance first, for speed, then the real one: only that says
@@ -334,7 +385,7 @@ export function WithdrawSection({
         setDest("");
         setAmount("");
         if (earlier && parseFloat(amount) >= parseFloat(earlier.usdcBalance)) {
-          setEmptied((prev) => [...prev, earlier.walletId]);
+          setEmptied((prev) => [...prev, `${earlier.blockchain}:${earlier.address}`]);
         }
         setEarlier(null);
         // Circle takes a little while to report the new balances.
@@ -492,7 +543,7 @@ export function WithdrawSection({
           }}
         >
           {earlierWallets.map((e) => (
-            <div key={e.walletId} className="mb-3 flex flex-wrap items-center gap-3">
+            <div key={`${e.blockchain}:${e.address}`} className="mb-3 flex flex-wrap items-center gap-3">
               <span>
                 <strong style={{ fontWeight: 600 }}>{parseFloat(e.usdcBalance).toFixed(2)} USDC</strong> is in your
                 earlier wallet {short(e.address)} on {chainLabel(e.blockchain)}.
@@ -501,14 +552,16 @@ export function WithdrawSection({
                 type="button"
                 className="btn btn-secondary"
                 style={{ padding: "6px 12px", fontSize: 12 }}
+                disabled={settingUp}
                 onClick={() => {
+                  if (!e.walletId) return void setUpEarlier(e);
                   setEarlier(e);
                   setAmount(e.usdcBalance);
                   // Their own current wallet is where most people want it.
                   setDest(balance?.address ?? "");
                 }}
               >
-                Withdraw it
+                {e.walletId ? "Withdraw it" : settingUp ? "Setting up…" : `Set it up on ${chainLabel(e.blockchain)}`}
               </button>
             </div>
           ))}
