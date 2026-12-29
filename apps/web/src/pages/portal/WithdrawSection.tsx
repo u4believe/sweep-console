@@ -221,6 +221,9 @@ export function WithdrawSection({
 
   /** Set while emptying an earlier wallet instead of the current one. */
   const [earlier, setEarlier] = useState<EarlierWallet | null>(null);
+  /** Emptied just now. Hidden at once rather than when the chain catches up. */
+  const [emptied, setEmptied] = useState<string[]>([]);
+  const earlierWallets = (balance?.earlierWallets ?? []).filter((e) => !emptied.includes(e.walletId));
   const [switching, setSwitching] = useState(false);
   const [switchNote, setSwitchNote] = useState("");
   const paidElsewhere =
@@ -272,7 +275,9 @@ export function WithdrawSection({
       .catch(() => setBalanceErr("Could not reach the API server"));
   }
 
-  useEffect(() => { void loadBalance(); }, [walletId]);
+  // The saved balance first, for speed, then the real one: only that says
+  // whether an earlier wallet still holds money.
+  useEffect(() => { void loadBalance().then(() => loadBalance(true)); }, [walletId]);
 
   async function handleRefresh() {
     setRefreshing(true);
@@ -328,13 +333,12 @@ export function WithdrawSection({
         setOutcome({ kind: "success" });
         setDest("");
         setAmount("");
+        if (earlier && parseFloat(amount) >= parseFloat(earlier.usdcBalance)) {
+          setEmptied((prev) => [...prev, earlier.walletId]);
+        }
         setEarlier(null);
-        // Refresh balance after a short delay
-        setTimeout(() => {
-          fetch(`${API_URL}/portal/wallet/circle/balance`, { credentials: "include" })
-            .then((r) => r.json())
-            .then((json: { data?: BalanceData }) => { if (json.data) setBalance(json.data); });
-        }, 3000);
+        // Circle takes a little while to report the new balances.
+        for (const ms of [5_000, 30_000]) setTimeout(() => void loadBalance(true), ms);
       });
     } catch (e) {
       setWithdrawing(false);
@@ -479,7 +483,7 @@ export function WithdrawSection({
         </button>
       </div>
 
-      {(paidElsewhere || switchNote || (balance?.earlierWallets?.length ?? 0) > 0) && (
+      {(paidElsewhere || switchNote || earlierWallets.length > 0) && (
         <div
           className="mb-5"
           style={{
@@ -487,7 +491,7 @@ export function WithdrawSection({
             background: "var(--color-surface)", border: "1px solid var(--color-neutral-300)",
           }}
         >
-          {balance?.earlierWallets?.map((e) => (
+          {earlierWallets.map((e) => (
             <div key={e.walletId} className="mb-3 flex flex-wrap items-center gap-3">
               <span>
                 <strong style={{ fontWeight: 600 }}>{parseFloat(e.usdcBalance).toFixed(2)} USDC</strong> is in your
@@ -501,7 +505,7 @@ export function WithdrawSection({
                   setEarlier(e);
                   setAmount(e.usdcBalance);
                   // Their own current wallet is where most people want it.
-                  setDest(balance.address ?? "");
+                  setDest(balance?.address ?? "");
                 }}
               >
                 Withdraw it
