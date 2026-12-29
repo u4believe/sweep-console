@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# The API with no signing keys, next to a settlement service that has them.
+# Started by run.sh, with its database and blanked environment. Needs a build.
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+[ -f dist/billing/runner.js ] || { echo "FAIL  run: pnpm --filter @sweep/api build"; exit 1; }
+T=$(mktemp -d); A=; W=; trap 'kill $A $W 2>/dev/null; rm -rf "$T"' EXIT
+K=0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80
+export JWT_SECRET=x PLATFORM_API_SIGNING_SECRET=x APP_URL=http://localhost:3000 DIRECT_SETTLEMENT_ENABLED=true
+export PLATFORM_TREASURY_ADDRESS=0x2222222222222222222222222222222222222222 SUPPORTED_SOURCE_CHAINS=base DELEGATION_RPC_84532=$ANVIL_URL ARC_TESTNET_RPC_URL=$ANVIL_URL
+unset NODE_ENV
+export QUERY_URL="$DATABASE_URL"
+sql() { node -e 'const {PrismaClient}=require("@prisma/client");const p=new PrismaClient();p.$queryRawUnsafe(process.argv[1]).then(r=>{console.log(r.map(x=>Object.values(x).join("|")).join("\n"));process.exit(0)}).catch(e=>{console.error(e.message);process.exit(1)})' "$1"; }
+fail=0; ok() { if [ "$2" = "$3" ]; then echo "PASS  $1"; else echo "FAIL  $1: expected [$3], got [$2]"; fail=1; fi; }
+
+sql "delete from jobs" >/dev/null
+PLATFORM_PRIVATE_KEY=$K JOB_QUEUES=settlement node dist/billing/runner.js > "$T/w" 2>&1 & W=$!
+for _ in $(seq 40); do grep -q "SIGNER_ADDRESSES=" "$T/w" && break; sleep 0.25; done
+ADDR=$(grep -oE 'SIGNER_ADDRESSES=\S+' "$T/w" | cut -d= -f2-)
+SIGNER_ADDRESSES="$ADDR" JOB_QUEUES=events PORT=18099 node dist/index.js > "$T/a" 2>&1 & A=$!
+for _ in $(seq 60); do curl -sf localhost:18099/health >/dev/null && break; sleep 0.25; done
+
+ok "split: the API holds no keys" "$(grep -c 'holds no signing keys' "$T/a")" 1
+sql "insert into mandates(id,\"mandateId\",\"merchantId\",\"externalRef\",\"maxAmount\",\"periodDuration\",interval,chains,\"expiresAt\",\"sessionToken\",\"linkExpiresAt\",\"isTestMode\",\"updatedAt\") select 'split','mdt_split',id,'u',5000000,2592000,'monthly','{base}',now()+interval '9 day','splittok',now()+interval '1 day',true,now() from merchants limit 1" >/dev/null
+BODY=$(curl -s localhost:18099/authorize/mdt_split)
+ok "split: a keyless API still names the right delegate" "$(echo "$BODY" | grep -oiE '"delegate":"0x[0-9a-f]{40}"' | head -1 | tr A-F a-f)" '"delegate":"0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"'
+sql "insert into jobs(id,queue,kind,payload,network,\"dedupeKey\",\"updatedAt\") values('s1','settlement','charge.execute','{\"chargeDbId\":\"none\"}','testnet','s1',now()),('s2','events','email.charge_receipt','{\"chargeDbId\":\"none\"}','testnet','s2',now())" >/dev/null
+for _ in $(seq 24); do [ "$(sql "select count(*) from jobs where status='done'")" = 2 ] && break; sleep 0.25; done
+ok "split: both queues are worked" "$(sql "select id,status from jobs order by id" | tr '\n' ' ')" "s1|done s2|done "
+ok "split: payments by settlement, not the API" "$(grep -c 'none vanished' "$T/w")/$(grep -c 'none vanished' "$T/a")" "1/0"
+[ $fail = 0 ] || { echo "--- worker"; tail -5 "$T/w"; echo "--- api"; tail -8 "$T/a"; echo "$BODY" | cut -c1-300; }
+exit $fail

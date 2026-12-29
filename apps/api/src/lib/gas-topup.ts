@@ -13,7 +13,8 @@
  * Native gas sent to an address belongs to that address, so this is a small
  * faucet and is fenced like one. Every rule is checked here, server-side:
  *
- *   1. ENABLED, with a dedicated GAS_TOPUP_PRIVATE_KEY. Never the delegate key
+ *   1. ENABLED, with a dedicated GAS_TOPUP_PRIVATE_KEY on the settlement
+ *      service. Never the delegate key
  *      (PLATFORM_PRIVATE_KEY): that key is named in every grant and cannot be
  *      rotated, and sharing it would put top-ups in the same nonce queue as
  *      renewal charges.
@@ -52,6 +53,7 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 import { prisma, withRetry } from "./prisma";
 import { getSourceClient, supportedSourceChains, type SourceChain } from "./gateway/chains";
+import { runAndWait } from "./jobs/queue";
 import { submitTransaction, SubmissionUnconfirmedError } from "./chain/submission";
 
 /**
@@ -108,8 +110,13 @@ export type TopUpSkip =
   | "over_ceiling"
   | "send_failed";
 
+/** Switched on. What the API checks; it never needs the key. */
 export function gasTopUpEnabled(): boolean {
-  return process.env.GAS_TOPUP_ENABLED === "true" && /^0x[0-9a-fA-F]{64}$/.test(process.env.GAS_TOPUP_PRIVATE_KEY ?? "");
+  return process.env.GAS_TOPUP_ENABLED === "true";
+}
+
+function gasTopUpKeyValid(): boolean {
+  return /^0x[0-9a-fA-F]{64}$/.test(process.env.GAS_TOPUP_PRIVATE_KEY ?? "");
 }
 
 function intEnv(name: string, fallback: number): number {
@@ -179,7 +186,7 @@ function startOfUtcDay(now = new Date()): Date {
   return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
 }
 
-export async function topUpForUpgrade(input: {
+export interface TopUpRequest {
   address: string;
   chainId: number;
   merchantId: string;
@@ -189,31 +196,64 @@ export async function topUpForUpgrade(input: {
   periodAmount: bigint;
   /** Chain ids the merchant offered on this session or mandate. */
   offeredChainIds: number[];
-}): Promise<TopUpResult> {
-  if (!gasTopUpEnabled()) return { funded: false, reason: "disabled" };
+}
+
+/** How long the payer's page waits. It gives up at 90 s and lets them pay. */
+const WAIT_MS = 75_000;
+
+/**
+ * Ask for a top-up from a service that does not hold the gas wallet's key.
+ *
+ * Refusals are answered here, at once, since most payers need no gas. A payer
+ * who qualifies is handed to settlement, which checks every rule again for
+ * itself: the caps protect its wallet, so it does not take the API's word.
+ */
+export async function requestTopUp(input: TopUpRequest): Promise<TopUpResult> {
+  const check = await checkTopUp(input);
+  if (!check.ok) return check.refusal;
+  const { periodAmount, ...rest } = input;
+  const answer = await runAndWait(
+    "gas.topup",
+    { ...rest, periodAmount: periodAmount.toString(), expiresAt: Date.now() + WAIT_MS },
+    WAIT_MS
+  );
+  return (answer as TopUpResult | null) ?? { funded: false, reason: "send_failed", detail: "no answer from settlement in time" };
+}
+
+type TopUpCheck =
+  | { ok: false; refusal: TopUpResult }
+  | { ok: true; address: Address; source: SourceChain; shortfall: bigint };
+
+/** Every rule that decides whether to send. Reads only; needs no key. */
+async function checkTopUp(input: TopUpRequest): Promise<TopUpCheck> {
+  const no = (reason: TopUpSkip, detail?: string): TopUpCheck => ({
+    ok: false,
+    refusal: { funded: false, reason, ...(detail ? { detail } : {}) },
+  });
+  if (!gasTopUpEnabled()) return no("disabled");
 
   const address = input.address.toLowerCase() as Address;
   const source = supportedSourceChains().find((c) => c.chain.id === input.chainId);
-  if (!source) return { funded: false, reason: "unsupported_chain" };
-  if (!input.offeredChainIds.includes(input.chainId)) return { funded: false, reason: "not_offered" };
+  if (!source) return no("unsupported_chain");
+  if (!input.offeredChainIds.includes(input.chainId)) return no("not_offered");
 
   const client = getSourceClient(source);
 
   // 3. A plain account. Any code — MetaMask's upgrade, another wallet's, or a
   //    contract — means there is nothing for gas to buy here.
   const code = await client.getCode({ address }).catch(() => undefined);
-  if (code && code !== "0x") return { funded: false, reason: "already_smart_account" };
+  if (code && code !== "0x") return no("already_smart_account");
 
   // 4. Short of gas.
   const [required, balance] = await Promise.all([requiredWei(source), client.getBalance({ address })]);
-  if (balance >= required) return { funded: false, reason: "has_gas" };
+  if (balance >= required) return no("has_gas");
   const shortfall = required - balance;
   const ceiling = MAX_TOPUP_WEI[source.key] ?? 0n;
   if (shortfall > ceiling) {
     console.warn(
       `[gas-topup] ${source.key}: needed ${shortfall} wei exceeds the ${ceiling} ceiling — fees spiked; payer pays their own upgrade`,
     );
-    return { funded: false, reason: "over_ceiling" };
+    return no("over_ceiling");
   }
 
   // 6. Once per address per chain (cheap read first; the unique index below
@@ -221,12 +261,12 @@ export async function topUpForUpgrade(input: {
   const prior = await withRetry(() =>
     prisma.gasTopUp.findUnique({ where: { address_chainId: { address, chainId: input.chainId } } }),
   );
-  if (prior) return { funded: false, reason: "already_funded" };
+  if (prior) return no("already_funded");
 
   // 5. Can pay one period from a single chain (any of them).
   const usdc = await largestUsdcBalance(address);
   if (usdc < input.periodAmount) {
-    return { funded: false, reason: "insufficient_usdc", detail: `${usdc} < ${input.periodAmount}` };
+    return no("insufficient_usdc", `${usdc} < ${input.periodAmount}`);
   }
 
   // 7. Daily caps.
@@ -237,12 +277,28 @@ export async function topUpForUpgrade(input: {
   ]);
   if (today >= intEnv("GAS_TOPUP_DAILY_MAX", DEFAULT_DAILY_MAX)) {
     console.warn(`[gas-topup] daily cap reached (${today}); payers pay their own upgrade until 00:00 UTC`);
-    return { funded: false, reason: "daily_cap" };
+    return no("daily_cap");
   }
   if (merchantToday >= intEnv("GAS_TOPUP_MERCHANT_DAILY_MAX", DEFAULT_MERCHANT_DAILY_MAX)) {
     console.warn(`[gas-topup] merchant ${input.merchantId} daily cap reached (${merchantToday})`);
-    return { funded: false, reason: "daily_cap" };
+    return no("daily_cap");
   }
+
+  return { ok: true, address, source, shortfall };
+}
+
+/**
+ * Check, reserve and send. Settlement only: it holds the key.
+ */
+export async function topUpForUpgrade(input: TopUpRequest): Promise<TopUpResult> {
+  if (gasTopUpEnabled() && !gasTopUpKeyValid()) {
+    console.error("[gas-topup] asked to send, but GAS_TOPUP_PRIVATE_KEY is missing here. Set it on the settlement service.");
+    return { funded: false, reason: "disabled" };
+  }
+  const check = await checkTopUp(input);
+  if (!check.ok) return check.refusal;
+  const { address, source, shortfall } = check;
+  const client = getSourceClient(source);
 
   // Reserve BEFORE sending. A second request for the same address and chain
   // fails on the unique index here instead of sending twice.
@@ -311,13 +367,17 @@ export async function topUpForUpgrade(input: {
  * address and balance on every chain — so "is it working?" is answered by the
  * deploy log, and an empty chain shows before a payer finds it. Never throws.
  */
-export async function logGasTopUpStatus(): Promise<void> {
+export async function logGasTopUpStatus(worksSettlement: boolean): Promise<void> {
   try {
     if (process.env.GAS_TOPUP_ENABLED !== "true") {
       console.log("[gas-topup] OFF (GAS_TOPUP_ENABLED is not \"true\") — payers pay their own upgrade gas");
       return;
     }
-    if (!gasTopUpEnabled()) {
+    if (!worksSettlement) {
+      console.log("[gas-topup] ON — sent by the settlement service");
+      return;
+    }
+    if (!gasTopUpKeyValid()) {
       console.warn("[gas-topup] OFF — GAS_TOPUP_ENABLED is true but GAS_TOPUP_PRIVATE_KEY is missing or not a 0x-prefixed 32-byte key");
       return;
     }

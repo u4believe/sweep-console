@@ -10,7 +10,7 @@ cleanup() { docker rm -f "$NAME" >/dev/null 2>&1 || true; kill ${ANVIL_PID:-} ${
 trap cleanup EXIT
 docker run -d --rm --name "$NAME" -e POSTGRES_PASSWORD=t -p 127.0.0.1:$PG:5432 postgres:16-alpine >/dev/null
 ANVIL="$(command -v anvil || echo "$HOME/.foundry/bin/anvil")"
-"$ANVIL" --chain-id 84532 --port $CHAIN --hardfork prague --silent & ANVIL_PID=$!
+"$ANVIL" --chain-id 84532 --block-base-fee-per-gas 5000000 --port $CHAIN --hardfork prague --silent & ANVIL_PID=$!
 "$ANVIL" --fork-url "${FORK_URL:-https://sepolia.base.org}" --port $((CHAIN + 1)) --hardfork prague --silent & FORK_PID=$!
 
 # Every variable .env defines, blanked: a developer's file holds real keys, a
@@ -23,11 +23,12 @@ while IFS= read -r k; do [ -n "$k" ] && export "$k="; done < <(node -e '
 export DATABASE_URL="postgresql://postgres:t@127.0.0.1:$PG/postgres?connection_limit=10"
 export DIRECT_URL="$DATABASE_URL" ANVIL_URL="http://127.0.0.1:$CHAIN" ANVIL_FORK_URL="http://127.0.0.1:$((CHAIN + 1))"
 for _ in $(seq 60); do docker exec "$NAME" pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1 && break; sleep 0.5; done
-npx prisma db push --schema=../web/prisma/schema.prisma --skip-generate >/dev/null
-npx prisma db execute --schema=../web/prisma/schema.prisma --file=../web/prisma/constraints.sql >/dev/null
+node_modules/.bin/prisma db push --schema=../web/prisma/schema.prisma --skip-generate >/dev/null
+node_modules/.bin/prisma db execute --schema=../web/prisma/schema.prisma --file=../web/prisma/constraints.sql >/dev/null
 # The smart-contract delegate needs the real EntryPoint, so it runs on a fork.
 status=0; MSCA=
-[ -n "${ONLY:-}" ] || { npx tsx tests/durable/msca.test.ts & MSCA=$!; }
-npx tsx tests/durable/durable.test.ts || status=1
+[ -n "${ONLY:-}" ] || { node_modules/.bin/tsx tests/durable/msca.test.ts & MSCA=$!; }
+node_modules/.bin/tsx tests/durable/durable.test.ts || status=1
+[ -n "${ONLY:-}" ] || bash tests/durable/split.sh || status=1
 [ -z "$MSCA" ] || wait $MSCA || status=1
 exit $status

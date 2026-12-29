@@ -110,13 +110,22 @@ export function getDelegateAddress(): Address {
 // happens to be the current default — grants are immutable, so old mandates keep
 // pointing at the key they were signed for. Omit it for sends that are not
 // redeeming a mandate (bridge legs, ERC-3009 pulls), which use the hosted relayer.
-function clientsFor(chainId: number, delegate?: Address) {
-  const chain = defineChain({
+function chainFor(chainId: number) {
+  return defineChain({
     id: chainId,
     name: `chain-${chainId}`,
     nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
     rpcUrls: { default: { http: [rpcUrlForChain(chainId)] } },
   });
+}
+
+/// For questions that need no key. The API asks them and holds none.
+function readerFor(chainId: number) {
+  return createPublicClient({ chain: chainFor(chainId), transport: http() });
+}
+
+function clientsFor(chainId: number, delegate?: Address) {
+  const chain = chainFor(chainId);
   const account = delegate ? accountForDelegate(delegate) : getRelayerAccount("hosted");
   return {
     account,
@@ -610,7 +619,7 @@ export async function delegationIdentity(
   const salt = String(delegation.salt);
 
   try {
-    const { publicClient } = clientsFor(chainId);
+    const publicClient = readerFor(chainId);
     const hash = await publicClient.readContract({
       address: delegationManager,
       abi: DELEGATION_STATE_ABI,
@@ -634,7 +643,7 @@ export async function isDelegationDisabled(
   delegationManager: Address,
   delegationHash: Hex
 ): Promise<boolean> {
-  const { publicClient } = clientsFor(chainId);
+  const publicClient = readerFor(chainId);
   return (await publicClient.readContract({
     address: delegationManager,
     abi: DELEGATION_STATE_ABI,

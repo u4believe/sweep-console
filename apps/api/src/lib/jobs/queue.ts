@@ -26,6 +26,18 @@ export interface JobPayloads {
     subscriberEmail: string;
     exceptSubscriptionId: string;
   };
+  /** Send a payer the gas for their account upgrade. The payer is waiting. */
+  "gas.topup": {
+    address: string;
+    chainId: number;
+    merchantId: string;
+    ref: string;
+    /** micro-USDC, as a string: JSON has no bigint. */
+    periodAmount: string;
+    offeredChainIds: number[];
+    /** Epoch ms after which nobody is waiting any more. */
+    expiresAt: number;
+  };
   "email.charge_receipt": { chargeDbId: string };
   "email.payment_receipt": { paymentDbId: string };
 }
@@ -35,6 +47,7 @@ const QUEUE_OF: Record<JobKind, JobQueue> = {
   "charge.execute": "settlement",
   "checkout.activate": "settlement",
   "subscription.retire_prior": "settlement",
+  "gas.topup": "settlement",
   "email.charge_receipt": "events",
   "email.payment_receipt": "events",
 };
@@ -102,11 +115,35 @@ export async function renewLease(id: string): Promise<void> {
   await prisma.job.updateMany({ where: mine(id), data: { lockedUntil: new Date(Date.now() + LEASE_MS) } });
 }
 
-export async function finishJob(id: string): Promise<void> {
+export async function finishJob(id: string, result?: unknown): Promise<void> {
   await prisma.job.updateMany({
     where: mine(id),
-    data: { status: "done", finishedAt: new Date(), lockedUntil: null, lockedBy: null, lastError: null },
+    data: { status: "done", finishedAt: new Date(), lockedUntil: null, lockedBy: null, lastError: null,
+      ...(result === undefined ? {} : { result: result as Prisma.InputJsonValue }) },
   });
+}
+
+/**
+ * Queue work and wait for its answer, for the few things a person is waiting
+ * on. Null means no answer in time: the work may still happen, so the caller
+ * must be content either way.
+ */
+export async function runAndWait<K extends JobKind>(
+  kind: K,
+  payload: JobPayloads[K],
+  timeoutMs: number
+): Promise<unknown | null> {
+  const dedupeKey = `${kind}:${randomUUID()}`;
+  await enqueue(prisma, kind, payload, dedupeKey);
+  wakeJobs();
+  const until = Date.now() + timeoutMs;
+  while (Date.now() < until) {
+    await new Promise((r) => setTimeout(r, 500));
+    const job = await prisma.job.findUnique({ where: { dedupeKey }, select: { status: true, result: true } });
+    if (job?.status === "done") return job.result;
+    if (job?.status === "dead") return null;
+  }
+  return null;
 }
 
 /** Put a job back for later. `countAttempt: false` when waiting, not failing. */

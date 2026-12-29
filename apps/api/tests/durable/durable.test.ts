@@ -4,7 +4,7 @@
 import http from "node:http";
 import assert from "node:assert/strict";
 import { createTestClient, http as rpc, publicActions, walletActions, type Hex } from "viem";
-import { privateKeyToAccount } from "viem/accounts";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 
 const db = new URL(process.env.DATABASE_URL ?? "");
 if (db.hostname !== "127.0.0.1") throw new Error("refusing to run against anything but a local database");
@@ -16,6 +16,10 @@ let fault: "none" | "lost" | "blocked" = "none";
 const proxy = http.createServer((req, res) => {
   let body = "";
   req.on("data", (c) => (body += c)).on("end", async () => {
+    // anvil suggests a 1 gwei tip, far above any L2, and top-ups refuse to pay it.
+    if (body.includes('"eth_maxPriorityFeePerGas"')) {
+      return void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: JSON.parse(body).id, result: "0xf4240" }));
+    }
     const sending = body.includes("eth_sendRawTransaction");
     if (sending && fault === "blocked") return void res.writeHead(502).end();
     const r = await fetch(process.env.ANVIL_URL!, { method: "POST", headers: { "content-type": "application/json" }, body });
@@ -284,6 +288,22 @@ async function main() {
     await clearSubs();
   });
 
+  test("a sandbox purchase never touches a live subscription, or is blocked by one", async () => {
+    await clearSubs();
+    const own = { customerId: customer.id, subscriberEmail: customer.email };
+    const live = await newSub(); await prisma.subscription.update({ where: { id: live.id }, data: { ...own, isTestMode: false, createdAt: new Date(1e12) } });
+    const { findSameTierSubscription } = await import("../../src/lib/checkout/same-tier");
+    const { findWalletConflict } = await import("../../src/lib/checkout/wallet-guard");
+    assert.equal(await findSameTierSubscription({ merchantId: merchant.id, planId: plan.id, tierId: null, customerDbId: customer.id }), null);
+    assert.equal(await findWalletConflict({ merchantId: merchant.id, walletAddress: PAYER, identity: { email: "other@example.test" } }), null);
+    assert.equal((await runDelegatedRenewalsOnce()).length, 0);
+    const sandbox = await newSub(); await prisma.subscription.update({ where: { id: sandbox.id }, data: own });
+    const { retirePriorActiveSubscriptions } = await import("../../src/lib/subscriptions/revoke");
+    await retirePriorActiveSubscriptions({ merchantId: merchant.id, merchantPublicId: "m", customerDbId: customer.id, subscriberEmail: customer.email, exceptSubscriptionId: sandbox.id });
+    assert.equal((await prisma.subscription.findUniqueOrThrow({ where: { id: live.id } })).status, "active");
+    await clearSubs();
+  });
+
   // ─── The queue ─────────────────────────────────────────────────────────────
   test("jobs: once per key, none after a rollback, no two workers on one, dead workers' jobs return", async () => {
     await prisma.job.deleteMany();
@@ -311,6 +331,38 @@ async function main() {
     await prisma.job.create({ data: { queue: "settlement", kind: "nonsense", payload: {}, dedupeKey: "bad", network: "testnet", maxAttempts: 1 } });
     await runJob((await claimJobs("settlement", 5))[0]!);
     assert.equal((await prisma.job.findUniqueOrThrow({ where: { dedupeKey: "bad" } })).status, "dead");
+  });
+  test("gas top-up: asked for without the key, sent by settlement, answered to the payer", async () => {
+    const { requestTopUp } = await import("../../src/lib/gas-topup");
+    process.env.GAS_TOPUP_ENABLED = "true"; delete process.env.GAS_TOPUP_PRIVATE_KEY;
+    const payer = privateKeyToAccount(generatePrivateKey()).address;
+    const ask = (over = {}) => requestTopUp({ address: payer, chainId: 84532, merchantId: merchant.id, ref: "t", periodAmount: 5_000_000n, offeredChainIds: [84532], ...over });
+    // Refusals never reach settlement, so nobody waits for them.
+    assert.deepEqual(await ask({ offeredChainIds: [] }), { funded: false, reason: "not_offered" });
+    assert.equal(await prisma.job.count({ where: { kind: "gas.topup" } }), 0);
+    const answer = ask();
+    let job;
+    for (let i = 0; i < 50 && !job; i++) {
+      await new Promise((r) => setTimeout(r, 200));
+      [job] = await claimJobs("settlement", 5);
+    }
+    assert.ok(job, `nothing reached settlement: ${JSON.stringify(await Promise.race([answer, "still waiting"]))}`);
+    process.env.GAS_TOPUP_PRIVATE_KEY = KEYS[1]; await runJob(job);
+    const after = await prisma.job.findUniqueOrThrow({ where: { id: job.id } });
+    assert.equal(after.status, "done", after.lastError ?? "");
+    const got = await answer; assert.equal(got.funded, true);
+    assert.equal(await chain.getBalance({ address: payer }), BigInt((got as { amountWei: string }).amountWei));
+    const late = privateKeyToAccount(generatePrivateKey()).address;
+    await enqueue(prisma, "gas.topup", { address: late, chainId: 84532, merchantId: merchant.id, ref: "t", periodAmount: "1", offeredChainIds: [84532], expiresAt: Date.now() - 1 }, "late");
+    await runJob((await claimJobs("settlement", 5))[0]!);
+    assert.equal(await chain.getBalance({ address: late }), 0n);
+  });
+  test("a settlement service that is down is noticed", async () => {
+    const { checkSettlementIsRunning } = await import("../../src/lib/jobs/watch");
+    await prisma.job.deleteMany();
+    await enqueue(prisma, "charge.execute", { chargeDbId: "x" }, "waiting");
+    assert.equal(await checkSettlementIsRunning(), 0);
+    assert.equal(await checkSettlementIsRunning(new Date(Date.now() + 6 * 60_000)), 1);
   });
   test("webhooks: two workers never send the same delivery, and a failure is retried", async () => {
     await prisma.webhookDelivery.updateMany({ data: { nextRetryAt: null } });

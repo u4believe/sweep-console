@@ -8,8 +8,10 @@ import {
   type ClaimedJob, type JobQueue,
 } from "./queue";
 import { RetryLater } from "./retry";
+import { checkSettlementIsRunning } from "./watch";
 
-const IDLE_MS = 3_000;
+/// Settlement is polled more often: payers wait on some of its work.
+const IDLE_MS: Record<JobQueue, number> = { settlement: 1_000, events: 3_000 };
 const CONCURRENCY: Record<JobQueue, number> = { settlement: 3, events: 5 };
 
 /**
@@ -36,10 +38,9 @@ export async function runJob(job: ClaimedJob): Promise<void> {
   const beat = setInterval(() => void renewLease(job.id).catch(() => undefined), LEASE_MS / 5);
   beat.unref();
   try {
-    const handler = JOB_HANDLERS[job.kind] as ((payload: unknown) => Promise<void>) | undefined;
+    const handler = JOB_HANDLERS[job.kind] as ((payload: unknown) => Promise<unknown>) | undefined;
     if (!handler) throw new Error(`no handler for ${job.kind}`);
-    await handler(job.payload);
-    await finishJob(job.id);
+    await finishJob(job.id, await handler(job.payload));
   } catch (e) {
     const why = e instanceof Error ? e.message : String(e);
     try {
@@ -75,7 +76,7 @@ export function startJobWorker(queues: JobQueue[]): (graceMs: number) => Promise
   const running = new Set<Promise<void>>();
   const stops: Array<() => void> = [];
 
-  const loop = (take: (free: number) => Promise<Array<Promise<void>>>, slots: number) => {
+  const loop = (take: (free: number) => Promise<Array<Promise<void>>>, slots: number, idleMs: number) => {
     let mineRunning = 0;
     let polling = false;
     let again = false;
@@ -108,7 +109,7 @@ export function startJobWorker(queues: JobQueue[]): (graceMs: number) => Promise
         polling = false;
       }
     };
-    const timer = setInterval(() => void poll(), IDLE_MS);
+    const timer = setInterval(() => void poll(), idleMs);
     const off = onWake(() => void poll());
     stops.push(() => {
       clearInterval(timer);
@@ -118,10 +119,16 @@ export function startJobWorker(queues: JobQueue[]): (graceMs: number) => Promise
   };
 
   for (const queue of queues) {
-    loop(async (free) => (await claimJobs(queue, free)).map(runJob), CONCURRENCY[queue]);
+    loop(async (free) => (await claimJobs(queue, free)).map(runJob), CONCURRENCY[queue], IDLE_MS[queue]);
   }
   // Webhook deliveries are their own queue: the delivery row is the job.
-  if (queues.includes("events")) loop((free) => deliverDueWebhooks(free), 10);
+  if (queues.includes("events")) loop((free) => deliverDueWebhooks(free), 10, IDLE_MS.events);
+
+  // Whoever does not settle keeps an eye on whoever does.
+  if (!queues.includes("settlement")) {
+    const watch = setInterval(() => void checkSettlementIsRunning(), 60_000);
+    stops.push(() => clearInterval(watch));
+  }
 
   return async (graceMs) => {
     stopping = true;

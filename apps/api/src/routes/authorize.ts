@@ -37,7 +37,7 @@ class PayeeUnavailable extends Error {}
 import { sendRailAuthorizationEmail } from "../lib/email/rail-authorization";
 import { notifyGrantAdded } from "../lib/rail-grant-events";
 import { supportedSourceChains } from "../lib/gateway/chains";
-import { topUpForUpgrade } from "../lib/gas-topup";
+import { requestTopUp } from "../lib/gas-topup";
 import { fireWebhook } from "../lib/webhooks/delivery";
 import {
   requestEmailOtp,
@@ -590,7 +590,7 @@ authorizeRouter.post("/authorize/:mandate_id/gas-topup", async (req, res) => {
     const offered = supportedSourceChains()
       .filter((c) => m.chains.includes(c.key))
       .map((c) => c.chain.id);
-    const result = await topUpForUpgrade({
+    const result = await requestTopUp({
       address: d.wallet_address,
       chainId: d.chain_id,
       merchantId: m.merchantId,

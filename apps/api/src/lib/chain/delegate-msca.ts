@@ -63,7 +63,7 @@ import {
 } from "viem";
 import { getUserOperationHash, toPackedUserOperation } from "viem/account-abstraction";
 import { toCircleSmartAccount } from "@circle-fin/modular-wallets-core";
-import { getGasRelayerAccount, getRelayerAccount, type RelayerMode } from "./signers";
+import { getGasRelayerAccount, getRelayerAccount, signerAddress, type RelayerMode } from "./signers";
 import { rpcUrlForChain } from "./delegation";
 import { withNonce } from "./nonce";
 import { awaitReceipt, submitTransaction, type RecordSubmission } from "./submission";
@@ -353,7 +353,7 @@ export function delegateAddressForNewGrant(mode: RelayerMode): Address {
           "delegate addresses into grants. Set exactly one."
       );
     }
-    return getRelayerAccount(mode).address;
+    return signerAddress(mode);
   }
   if (delegateMscaEnabled() && msca) return msca;
 
@@ -382,14 +382,14 @@ export function delegateAddressForNewGrant(mode: RelayerMode): Address {
   if (half && !mscaFallbackWarned) {
     mscaFallbackWarned = true;
     console.warn(
-      `[delegate] NEW GRANTS WILL NAME THE OWNER EOA ${getRelayerAccount(mode).address}, not an ` +
+      `[delegate] NEW GRANTS WILL NAME THE OWNER EOA ${signerAddress(mode)}, not an ` +
         `MSCA. DELEGATE_MSCA_ENABLED=${process.env.DELEGATE_MSCA_ENABLED ?? "(unset)"} and the ` +
         `${mode === "external" ? "EXTERNAL_RELAYER_MSCA_ADDRESS" : "RENEWAL_DELEGATE_MSCA_ADDRESS"} ` +
         `is ${msca ?? "(unset)"}. Set BOTH to pin the MSCA — naming the EOA pins the key, so ` +
         `rotating it would orphan every grant signed in the meantime.`
     );
   }
-  return getRelayerAccount(mode).address;
+  return signerAddress(mode);
 }
 
 /**

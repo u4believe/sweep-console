@@ -4,15 +4,21 @@
 import { executeCharge } from "../../billing/direct-charge";
 import { executeCrossChainActivation } from "../checkout/cctp-activate";
 import { retirePriorActiveSubscriptions } from "../subscriptions/revoke";
+import { topUpForUpgrade } from "../gas-topup";
 import { sendPaymentReceipt } from "../email/receipt";
 import { sendRailChargeReceipt } from "../email/rail-receipt";
 import type { JobKind, JobPayloads } from "./queue";
 
-export const JOB_HANDLERS: { [K in JobKind]: (payload: JobPayloads[K]) => Promise<void> } = {
+export const JOB_HANDLERS: { [K in JobKind]: (payload: JobPayloads[K]) => Promise<unknown> } = {
   "charge.execute": (p) => executeCharge(p.chargeDbId),
   "checkout.activate": (p) => executeCrossChainActivation(p.sweepDbId),
   "subscription.retire_prior": async (p) => {
     await retirePriorActiveSubscriptions(p);
+  },
+  "gas.topup": async (p) => {
+    // Gas sent after the payer has given up buys nothing.
+    if (Date.now() > p.expiresAt) return { funded: false, reason: "expired" };
+    return topUpForUpgrade({ ...p, periodAmount: BigInt(p.periodAmount) });
   },
   "email.charge_receipt": (p) => sendRailChargeReceipt(p.chargeDbId),
   "email.payment_receipt": (p) => sendPaymentReceipt(p.paymentDbId),

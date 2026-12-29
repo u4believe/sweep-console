@@ -1335,6 +1335,8 @@ model Job {
   lockedUntil DateTime?
   lockedBy    String?
   lastError   String?
+  /// What the job answered, when someone is waiting for it (runAndWait).
+  result      Json?
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
   finishedAt  DateTime?

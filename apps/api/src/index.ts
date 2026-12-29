@@ -25,6 +25,7 @@ import { devRouter } from "./routes/dev";
 import { IS_DEV, DEV_ROUTES_ENABLED } from "./lib/env";
 import { circleWebhooksRouter } from "./routes/circle-webhooks";
 import { apiLimiter, authLimiter, clientErrorLimiter } from "./middleware/rateLimit";
+import { logSignerSetup } from "./lib/chain/signers";
 import { queuesFor, startJobWorker } from "./lib/jobs/worker";
 import { startBillingEngine } from "./billing/scheduler";
 import { prisma } from "./lib/prisma";
@@ -285,11 +286,13 @@ async function start() {
       await new Promise((r) => setTimeout(r, 2000));
     }
   }
+  const queues = queuesFor("api");
+  logSignerSetup(queues.includes("settlement"));
   const server = app.listen(PORT, () => {
     console.log(`[api] Sweep Console API running on port ${PORT} (node ${process.version})`);
     // Whether upgrade gas is covered, and the gas wallet's balances. Async and
     // never fatal: it reads four chains, and a slow RPC must not delay boot.
-    void logGasTopUpStatus();
+    void logGasTopUpStatus(queues.includes("settlement"));
     /**
      * The mode and the host links will carry, on the first lines of the log.
      *
@@ -314,7 +317,7 @@ async function start() {
   if (process.env.BILLING_IN_PROCESS === "true") {
     startBillingEngine();
   }
-  const stopJobs = startJobWorker(queuesFor("api"));
+  const stopJobs = startJobWorker(queues);
 
   // Release DB connections on shutdown. `tsx watch` SIGTERMs the old process on
   // every file change; without this the connections linger on the pooler and,

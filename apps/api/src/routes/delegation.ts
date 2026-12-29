@@ -17,7 +17,7 @@ import { settlementIsSeparate } from "../lib/chain/signers";
 import { INTERVAL_SECONDS } from "../lib/checkout/complete";
 import { enqueue, wakeJobs } from "../lib/jobs/queue";
 import { resolveCheckoutCustomer, verifyEmailToken, lookupCustomerByWallet } from "../lib/checkout/identity";
-import { topUpForUpgrade } from "../lib/gas-topup";
+import { requestTopUp } from "../lib/gas-topup";
 import {
   findWalletConflict,
   walletConflictMessage,
@@ -227,7 +227,7 @@ delegationRouter.post("/internal/checkout/:session_id/gas-topup", async (req, re
     if (!walletProved) return err(res, "Verify your email first.", 403, "email_unverified");
 
     const tier = await resolveTier(session.plan, session.tierId);
-    const result = await topUpForUpgrade({
+    const result = await requestTopUp({
       address: d.wallet_address,
       chainId: d.chain_id,
       merchantId: session.merchantId,

@@ -25,7 +25,7 @@ import { settlementIsSeparate } from "../lib/chain/signers";
 import { INTERVAL_SECONDS } from "../lib/checkout/complete";
 import { directSettlementEnabled, settlementPayees } from "../lib/chain/direct-settlement";
 import { WALLET_SELECT, walletFor } from "../lib/merchant-wallet";
-import { topUpForUpgrade } from "../lib/gas-topup";
+import { requestTopUp } from "../lib/gas-topup";
 
 export const customerPortalRouter = Router();
 
@@ -469,7 +469,7 @@ customerPortalRouter.post("/subscriptions/:id/gas-topup", async (req, res) => {
     if (sub.walletAddress.toLowerCase() !== d.wallet_address.toLowerCase()) {
       return err(res, "Use the wallet this subscription pays from.", 409, "wallet_mismatch");
     }
-    const result = await topUpForUpgrade({
+    const result = await requestTopUp({
       address: d.wallet_address,
       chainId: d.chain_id,
       merchantId: sub.merchantId,
@@ -508,7 +508,7 @@ customerPortalRouter.post("/mandates/:id/gas-topup", async (req, res) => {
     const offered = supportedSourceChains()
       .filter((c) => m.chains.map((k) => k.toLowerCase()).includes(c.key))
       .map((c) => c.chain.id);
-    const result = await topUpForUpgrade({
+    const result = await requestTopUp({
       address: d.wallet_address,
       chainId: d.chain_id,
       merchantId: m.merchantId,

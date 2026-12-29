@@ -39,7 +39,7 @@ import { createPublicClient, formatEther, formatUnits, getAddress, http, type Ad
 import { base, arbitrum, optimism } from "viem/chains";
 import { defineChain } from "viem";
 import { arcChain } from "../chain/contract";
-import { getRelayerAccount, type RelayerMode, getGasRelayerAccount} from "../chain/signers";
+import { gasPayerAddress, signerAddress, type RelayerMode } from "../chain/signers";
 import { isMainnet } from "../gateway/chains";
 import { delegate7702Enabled } from "../chain/delegate-7702";
 
@@ -151,7 +151,7 @@ export async function readTreasury(): Promise<TreasuryRow[]> {
    * about itself.
    */
   try {
-    if (getRelayerAccount("external").address !== getRelayerAccount("hosted").address) {
+    if (signerAddress("external") !== signerAddress("hosted")) {
       delegates.push(["external", "external"]);
     }
   } catch {
@@ -202,7 +202,7 @@ export async function readTreasury(): Promise<TreasuryRow[]> {
          */
         let owner: string | null = null;
         try {
-          owner = (getGasRelayerAccount() ?? getRelayerAccount(mode)).address;
+          owner = gasPayerAddress(mode);
         } catch {
           // No key for this role at all. Still listed, with the balance
           // unknown, so the gap is visible rather than silent.
@@ -233,7 +233,7 @@ export async function readTreasury(): Promise<TreasuryRow[]> {
   try {
     const arc = arcChain();
     const client = createPublicClient({ chain: arc, transport: http() });
-    const who = getRelayerAccount("hosted").address;
+    const who = signerAddress("hosted");
     const usdc = (process.env.USDC_ADDRESS ?? "0x3600000000000000000000000000000000000000") as Address;
     let balance = "?";
     try {

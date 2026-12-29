@@ -32,7 +32,7 @@
 import { createPublicClient, http, type Address, type Hex } from "viem";
 import { rpcUrlForChain } from "../lib/chain/delegation";
 import { chainKeyForId, supportedSourceChains } from "../lib/gateway/chains";
-import { getPlatformAccount, getRelayerAccount, getSettlementAddress } from "../lib/chain/signers";
+import { getSettlementAddress, signerAddress } from "../lib/chain/signers";
 
 
 /**
@@ -83,9 +83,9 @@ export interface DelegationFinding {
 function watchedAddresses(): { address: Address; role: string }[] {
   const rows: { address: Address; role: string }[] = [
     { address: getSettlementAddress(), role: "settlement" },
-    { address: getRelayerAccount("hosted").address, role: "renewal delegate" },
-    { address: getRelayerAccount("external").address, role: "external relayer" },
-    { address: getPlatformAccount().address, role: "platform" },
+    { address: signerAddress("hosted"), role: "renewal delegate" },
+    { address: signerAddress("external"), role: "external relayer" },
+    { address: signerAddress("platform"), role: "platform" },
   ];
   const seen = new Set<string>();
   return rows.filter((r) => {

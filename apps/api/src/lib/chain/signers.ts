@@ -23,7 +23,7 @@
 // accountForDelegate() below is for.
 
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
-import type { LocalAccount } from "viem";
+import { getAddress, isAddress, type LocalAccount } from "viem";
 import { kmsSignerFromEnv, toKmsAccount } from "./kms-signer";
 import type { Address, Hex } from "viem";
 
@@ -123,9 +123,110 @@ export function getGasRelayerAccount(): LocalAccount | null {
   return pk ? accountFor(pk, "GAS_RELAYER_PRIVATE_KEY") : null;
 }
 
+// ─── Addresses, without the keys ─────────────────────────────────────────────
+//
+// The public API has to KNOW these addresses: a grant names the delegate, the
+// operator screen lists what needs funding. It never has to sign as them. So
+// once settlement runs as its own service the API is given the addresses, in
+// SIGNER_ADDRESSES, and holds none of the keys.
+
+export type SignerRole = "platform" | "hosted" | "external" | "settlement" | "gas";
+const ROLES: SignerRole[] = ["platform", "hosted", "external", "settlement", "gas"];
+
+function givenAddresses(): Partial<Record<SignerRole, Address>> | null {
+  const raw = process.env.SIGNER_ADDRESSES?.trim();
+  if (!raw) return null;
+  const out: Partial<Record<SignerRole, Address>> = {};
+  for (const part of raw.split(",")) {
+    const [role, address] = part.split("=").map((x) => x.trim());
+    if (!ROLES.includes(role as SignerRole) || !isAddress(address ?? "", { strict: false })) {
+      throw new Error(
+        `SIGNER_ADDRESSES has "${part.trim()}", which is not role=0xaddress. Copy the line the ` +
+          `settlement service prints when it starts.`
+      );
+    }
+    out[role as SignerRole] = getAddress(address!);
+  }
+  return out;
+}
+
+function accountForRole(role: SignerRole): LocalAccount | null {
+  switch (role) {
+    case "platform": return getPlatformAccount();
+    case "hosted": return getRelayerAccount("hosted");
+    case "external": return getRelayerAccount("external");
+    case "settlement": return getSettlementAccount();
+    case "gas": return getGasRelayerAccount();
+  }
+}
+
+/**
+ * A role's address: from SIGNER_ADDRESSES when it is set, else from the key.
+ *
+ * Never falls from one to the other for a missing entry. The wrong delegate in
+ * a grant is a subscriber who can never be charged, so a gap has to stop here.
+ */
+export function signerAddress(role: SignerRole): Address {
+  const given = givenAddresses();
+  const address = given ? given[role] : accountForRole(role)?.address;
+  if (!address) throw new Error(`no address for the ${role} signer${given ? " in SIGNER_ADDRESSES" : ""}`);
+  return address;
+}
+
 /// The address checkout shows the subscriber, so the grant names the right delegate.
 export function getRelayerAddress(mode: RelayerMode = "hosted"): Address {
-  return getRelayerAccount(mode).address;
+  return signerAddress(mode);
+}
+
+/// Who pays for gas: the gas relayer when there is one, else the delegate's key.
+export function gasPayerAddress(mode: RelayerMode = "hosted"): Address {
+  const given = givenAddresses();
+  if (given) return given.gas ?? signerAddress(mode);
+  return (getGasRelayerAccount() ?? getRelayerAccount(mode)).address;
+}
+
+/** Variables that let a process sign or pay. Only settlement needs any of them. */
+const KEY_VARIABLES =
+  /^(PLATFORM|RENEWAL_DELEGATE|EXTERNAL_RELAYER|SETTLEMENT|GAS_RELAYER|GAS_TOPUP)_PRIVATE_KEY$|^KMS_(PROVIDER|REGION|KEY_\w+)$|^AWS_(ACCESS_KEY_ID|SECRET_ACCESS_KEY|SESSION_TOKEN)$/;
+
+/**
+ * Say at start-up what this process can sign as, and what it should not hold.
+ *
+ * Settlement prints the exact SIGNER_ADDRESSES value the API needs, derived from
+ * the keys, so nobody has to work an address out by hand. An API that has given
+ * settlement away lists the key variables it still carries.
+ */
+export function logSignerSetup(worksSettlement: boolean): void {
+  if (worksSettlement) {
+    const derived: Array<readonly [SignerRole, Address]> = [];
+    for (const role of ROLES) {
+      try {
+        const address = accountForRole(role)?.address;
+        if (address) derived.push([role, address]);
+      } catch (e) {
+        console.error(`[signers] this service collects payments but cannot sign as ${role}: ${(e as Error).message}`);
+      }
+    }
+    console.log(`[signers] this service signs. For the API: SIGNER_ADDRESSES=${derived.map(([r, a]) => `${r}=${a}`).join(",")}`);
+    const given = givenAddresses();
+    for (const [role, address] of derived) {
+      if (given && given[role] !== address) {
+        throw new Error(`SIGNER_ADDRESSES names ${given[role] ?? "nothing"} for ${role}, but this service's key is ${address}`);
+      }
+    }
+    return;
+  }
+  const held = Object.keys(process.env).filter((k) => KEY_VARIABLES.test(k) && process.env[k]).sort();
+  if (!givenAddresses()) {
+    console.warn(
+      `[signers] settlement runs elsewhere, but SIGNER_ADDRESSES is not set here. Set it, from the settlement ` +
+        `service's own log, before removing any key.`
+    );
+  } else if (held.length > 0) {
+    console.warn(`[signers] this service no longer signs. Remove: ${held.join(", ")}`);
+  } else {
+    console.log("[signers] this service holds no signing keys");
+  }
 }
 
 /**
@@ -150,7 +251,7 @@ export function getSettlementAccount(): LocalAccount {
 }
 
 export function getSettlementAddress(): Address {
-  return getSettlementAccount().address;
+  return signerAddress("settlement");
 }
 
 /**
@@ -165,11 +266,12 @@ export function settlementIsSeparate(): boolean {
   return !knownDelegates().some((d) => d.toLowerCase() === settlement);
 }
 
-/// Every delegate address this deployment currently holds a key for.
+/// Every delegate address this deployment signs as.
 export function knownDelegates(): Address[] {
   const seen = new Map<string, Address>();
-  for (const account of [getPlatformAccount(), getRelayerAccount("hosted"), getRelayerAccount("external")]) {
-    seen.set(account.address.toLowerCase(), account.address);
+  for (const role of ["platform", "hosted", "external"] as const) {
+    const address = signerAddress(role);
+    seen.set(address.toLowerCase(), address);
   }
   return [...seen.values()];
 }
