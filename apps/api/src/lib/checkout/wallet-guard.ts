@@ -15,6 +15,7 @@
 // the wallet with exactly one.
 
 import { prisma } from "../prisma";
+import { payerScope } from "../payer-scope";
 import { maskEmail, normalizeEmail } from "./identity";
 
 /// Statuses that still bill, and so still hold the wallet.
@@ -56,6 +57,8 @@ export async function findWalletConflict(params: {
     where: {
       merchantId,
       walletAddress,
+      // A sandbox subscription must not block a live sale, nor the reverse.
+      ...payerScope(),
       status: { in: CHARGEABLE },
       ...(mine.length > 0 ? { NOT: { OR: mine } } : {}),
     },

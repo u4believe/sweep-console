@@ -102,7 +102,7 @@ export async function retirePriorActiveSubscriptions(params: {
   // would cancel the plan they just bought.
   const kept = await prisma.subscription.findUnique({
     where: { id: exceptSubscriptionId },
-    select: { createdAt: true },
+    select: { createdAt: true, isTestMode: true },
   });
   if (!kept) return 0;
 
@@ -111,6 +111,10 @@ export async function retirePriorActiveSubscriptions(params: {
       merchantId,
       id: { not: exceptSubscriptionId },
       createdAt: { lt: kept.createdAt },
+      // Its own mode only. Sandbox and live share this database and one person is
+      // the same customer in both, so on 2026-12-28 a sandbox test purchase
+      // cancelled that person's paid live subscription.
+      isTestMode: kept.isTestMode,
       status: { in: ["active", "trialing", "past_due"] },
       // The customer is the anchor: only subscriptions belonging to the identity
       // that just proved itself may be retired. Matching on subscriberEmail alone

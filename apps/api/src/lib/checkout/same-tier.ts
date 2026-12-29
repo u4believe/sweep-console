@@ -11,6 +11,7 @@
 // same, and a repriced tier stops matching its own subscribers — so amount and
 // interval cannot answer "which tier is this".
 import { prisma } from "../prisma";
+import { payerScope } from "../payer-scope";
 import { normalizeEmail } from "./identity";
 
 /// Statuses that still bill, and so still represent "you already have this".
@@ -47,6 +48,7 @@ export async function findSameTierSubscription(params: {
     where: {
       merchantId,
       planId,
+      ...payerScope(),
       status: { in: LIVE },
       // The same identity rule wallet-guard uses: the customer row is the anchor,
       // and the email branch is restricted to legacy subscriptions with no

@@ -746,6 +746,8 @@ export async function runDelegatedRenewalsOnce(): Promise<RenewalOutcome[]> {
       expiry: { gt: now },
       subscriptionId: { not: null },
       mode: "hosted",
+      // The other network's renewals belong to the other deployment.
+      subscription: { isTestMode: !isMainnet() },
     },
     include: { subscription: { include: { merchant: true, plan: true } } },
   });
@@ -765,6 +767,7 @@ export async function runDelegatedRenewalsOnce(): Promise<RenewalOutcome[]> {
   // whose authorization is gone and which only the subscriber can restore.
   const grantless = await prisma.subscription.findMany({
     where: {
+      isTestMode: !isMainnet(),
       status: { in: ["active", "past_due"] },
       currentPeriodEnd: { lte: now },
       plan: { archived: false },
