@@ -49,12 +49,12 @@ interface BalanceData {
 
 interface EarlierWallet {
   blockchain: string;
-  /** Null until it is set up on this chain; it can't be withdrawn from before. */
+  /** Null when Circle can't send from it on this chain. */
   walletId: string | null;
   address: string;
   usdcBalance: string;
-  /** Not a smart account, so its transfer fee isn't sponsored. */
-  needsGas: boolean;
+  /** It can sign its balance over to the current wallet, with no fee to pay. */
+  canMove: boolean;
 }
 
 const short = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`;
@@ -227,50 +227,54 @@ export function WithdrawSection({
   const earlierWallets = (balance?.earlierWallets ?? []).filter(
     (e) => !emptied.includes(`${e.blockchain}:${e.address}`)
   );
-  const [settingUp, setSettingUp] = useState(false);
+  const [moving, setMoving] = useState(false);
 
-  async function setUpEarlier(e: EarlierWallet) {
-    setSettingUp(true);
+  /** Empty an earlier wallet into the current one: they sign, Sweep sends it. */
+  async function moveEarlier(e: EarlierWallet) {
+    setMoving(true);
     setSwitchNote("");
-    try {
-      const res = await apiFetch(`/portal/wallet/circle/earlier/register`, {
+    const post = (path: string, body: unknown) =>
+      apiFetch(`/portal/wallet/circle/earlier/${path}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ address: e.address, blockchain: e.blockchain }),
+        body: JSON.stringify(body),
       });
+    try {
+      const res = await post("move", { address: e.address, blockchain: e.blockchain });
       if (!res.ok) {
         if (await wasCancelled(res)) return;
-        await throwApiError(res, "Couldn't set up that wallet");
+        await throwApiError(res, "Couldn't start that transfer");
       }
       const d = ((await res.json()) as {
-        data: { userToken?: string; encryptionKey?: string; challengeId?: string; appId?: string };
+        data: { move: unknown; userToken: string; encryptionKey: string; challengeId: string; appId?: string };
       }).data;
-      if (d.challengeId) {
-        const { W3SSdk } = await loadCircleSdk();
-        const sdk = new W3SSdk();
-        sdk.setAppSettings({ appId: import.meta.env.VITE_CIRCLE_APP_ID ?? d.appId ?? "" });
-        sdk.setAuthentication({ userToken: d.userToken!, encryptionKey: d.encryptionKey! });
-        await new Promise<void>((resolve, reject) =>
-          sdk.execute(d.challengeId!, (err) =>
-            err ? reject(new Error(err.message ?? "The PIN step was cancelled")) : resolve()
-          )
-        );
+      const { W3SSdk } = await loadCircleSdk();
+      const sdk = new W3SSdk();
+      sdk.setAppSettings({ appId: import.meta.env.VITE_CIRCLE_APP_ID ?? d.appId ?? "" });
+      sdk.setAuthentication({ userToken: d.userToken, encryptionKey: d.encryptionKey });
+      const signature = await new Promise<string>((resolve, reject) =>
+        sdk.execute(d.challengeId, (err, result) => {
+          const signed = (result as { data?: { signature?: string } } | undefined)?.data?.signature;
+          if (err) reject(new Error(`${err.message ?? "The PIN step was cancelled"}. No money moved.`));
+          else if (signed) resolve(signed);
+          else reject(new Error("Your wallet didn't return a signature. No money moved."));
+        })
+      );
+      setSwitchNote("Signed. Sending it now…");
+      const sent = await post("submit", { move: d.move, signature, blockchain: e.blockchain });
+      if (!sent.ok) await throwApiError(sent, "Couldn't send that transfer");
+      const { status } = ((await sent.json()) as { data: { status: string } }).data;
+      if (status === "moved") {
+        setEmptied((prev) => [...prev, `${e.blockchain}:${e.address}`]);
+        setSwitchNote(`Done. ${parseFloat(e.usdcBalance).toFixed(2)} USDC is in your current wallet.`);
+      } else {
+        setSwitchNote("It's taking longer than usual. Refresh in a minute to check before trying again.");
       }
-      // Circle creates the wallet just after it accepts the PIN.
-      for (let i = 0; i < 5; i++) {
-        await new Promise((r) => setTimeout(r, 3000));
-        const fresh = await loadBalance(true);
-        const now = fresh?.earlierWallets?.find((w) => w.address === e.address && w.blockchain === e.blockchain);
-        if (now?.walletId) {
-          setSwitchNote("Ready. You can withdraw it now.");
-          return;
-        }
-      }
-      setSwitchNote("It isn't ready yet. Press Refresh in a minute. If nothing changes, contact support. Your money is safe.");
+      for (const ms of [5_000, 30_000]) setTimeout(() => void loadBalance(true), ms);
     } catch (x) {
-      setSwitchNote(x instanceof Error ? x.message : "Couldn't set up that wallet");
+      setSwitchNote(x instanceof Error ? x.message : "Couldn't move that money");
     } finally {
-      setSettingUp(false);
+      setMoving(false);
     }
   }
 
@@ -548,21 +552,21 @@ export function WithdrawSection({
                 <strong style={{ fontWeight: 600 }}>{parseFloat(e.usdcBalance).toFixed(2)} USDC</strong> is in your
                 earlier wallet {short(e.address)} on {chainLabel(e.blockchain)}.
               </span>
-              <button
+              {(e.canMove || e.walletId) && <button
                 type="button"
                 className="btn btn-secondary"
                 style={{ padding: "6px 12px", fontSize: 12 }}
-                disabled={settingUp}
+                disabled={moving}
                 onClick={() => {
-                  if (!e.walletId) return void setUpEarlier(e);
+                  if (e.canMove) return void moveEarlier(e);
                   setEarlier(e);
                   setAmount(e.usdcBalance);
                   // Their own current wallet is where most people want it.
                   setDest(balance?.address ?? "");
                 }}
               >
-                {e.walletId ? "Withdraw it" : settingUp ? "Setting up…" : `Set it up on ${chainLabel(e.blockchain)}`}
-              </button>
+                {!e.canMove ? "Withdraw it" : moving ? "Moving…" : "Move it to this wallet"}
+              </button>}
             </div>
           ))}
           {paidElsewhere && (
@@ -611,13 +615,6 @@ export function WithdrawSection({
             >
               Cancel
             </button>
-            {earlier.needsGas && (
-              <span style={{ display: "block", marginTop: 6, color: "var(--color-accent-700)" }}>
-                We can't cover the network fee for this older wallet. First send about{" "}
-                {earlier.blockchain === "MONAD" ? "0.05 MON" : "0.00005 ETH"} on {chainLabel(earlier.blockchain)} to{" "}
-                <span style={{ fontFamily: "ui-monospace, Menlo, monospace", wordBreak: "break-all" }}>{earlier.address}</span>.
-              </span>
-            )}
           </p>
         )}
         {!earlier && (balance?.chains?.length ?? 0) > 1 && (

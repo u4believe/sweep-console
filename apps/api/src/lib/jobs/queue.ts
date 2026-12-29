@@ -10,6 +10,8 @@ import { randomUUID } from "crypto";
 import { hostname } from "os";
 import { prisma, type AppPrismaClient } from "../prisma";
 import { isMainnet } from "../gateway/chains";
+import type { Move } from "../earlier-wallet";
+import type { Hex } from "viem";
 
 export type JobQueue = "settlement" | "events";
 
@@ -38,6 +40,8 @@ export interface JobPayloads {
     /** Epoch ms after which nobody is waiting any more. */
     expiresAt: number;
   };
+  /** Submit a signed transfer out of a creator's earlier wallet. They are waiting. */
+  "wallet.move": { move: Move; signature: Hex };
   "email.charge_receipt": { chargeDbId: string };
   "email.payment_receipt": { paymentDbId: string };
 }
@@ -48,6 +52,7 @@ const QUEUE_OF: Record<JobKind, JobQueue> = {
   "checkout.activate": "settlement",
   "subscription.retire_prior": "settlement",
   "gas.topup": "settlement",
+  "wallet.move": "settlement",
   "email.charge_receipt": "events",
   "email.payment_receipt": "events",
 };

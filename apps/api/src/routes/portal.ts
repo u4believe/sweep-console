@@ -5,7 +5,9 @@ import { addMinutes } from "date-fns";
 import { verifyMessage, type Address, type Hex } from "viem";
 import type { Prisma } from "@prisma/client";
 import { WALLET_SELECT, walletFor, walletWrite } from "../lib/merchant-wallet";
-import { circleBlockchain, circleBlockchains, circleUserIdForType, creatorAccountType, usdcOnSettlementChain, readCreatorWalletChains, formatUsdc, parseUsdc } from "../lib/circle";
+import { newMove, moveTypedData, signedByHolder, type Move, type MoveResult } from "../lib/earlier-wallet";
+import { runAndWait } from "../lib/jobs/queue";
+import { createCircleTypedDataChallenge, circleBlockchain, circleBlockchains, circleUserIdForType, creatorAccountType, usdcOnSettlementChain, readCreatorWalletChains, formatUsdc, parseUsdc } from "../lib/circle";
 import { directSettlementEnabled } from "../lib/chain/direct-settlement";
 import {
   destinations as nearDestinations,
@@ -2707,36 +2709,88 @@ portalRouter.post("/wallet/circle/use-current", stepUpForWalletChange, async (re
   }
 });
 
-// ─── POST /portal/wallet/circle/earlier/register ──────────────────────────────
+// ─── POST /portal/wallet/circle/earlier/move, then /earlier/submit ────────────
 //
-// Register an earlier wallet on the chain its USDC is on, so Circle can send
-// from it. An EOA keeps its address across chains. The payout address is not
-// touched; the balance route shows afterwards whether the address came back.
-portalRouter.post("/wallet/circle/earlier/register", stepUpForWalletChange, async (req, res) => {
+// Empty an earlier wallet Circle cannot send from, into the current one. The
+// first route has the creator sign with their PIN; the second submits it.
+// Registering the wallet on the chain was tried: Circle took the PIN and the
+// old address still did not appear there.
+async function findMove(dbId: string, address: string, blockchain: string) {
+  const multi = await readCreatorWalletChains(dbId);
+  if (!multi.ok) return { refusal: { message: "We couldn't reach your wallet just now. Try again shortly.", status: 503, code: "wallet_unavailable" } };
+  const from = multi.earlier.find((e) => e.address.toLowerCase() === address.toLowerCase() && e.blockchain === blockchain);
+  const to = multi.chains.find((c) => c.blockchain === blockchain);
+  const source = supportedSourceChains().find((c) => c.circle === blockchain);
+  if (!from || !to || !source || from.accountType?.toUpperCase() === "SCA") {
+    return { refusal: { message: "That wallet isn't one of yours, or it's empty.", status: 404, code: "wallet_not_found" } };
+  }
+  return { from, to, source };
+}
+
+portalRouter.post("/wallet/circle/earlier/move", requireStepUp("payout.withdraw"), async (req, res) => {
   const dbId = (req as PortalRequest).merchantDbId;
   const parsed = z.object({ address: z.string(), blockchain: z.string() }).safeParse(req.body);
-  if (!parsed.success) return err(res, "Choose which wallet to set up.", 400);
+  if (!parsed.success) return err(res, "Choose which wallet to empty.", 400);
   try {
-    const multi = await readCreatorWalletChains(dbId);
-    if (!multi.ok) {
-      return err(res, "We couldn't reach your wallet just now. Try again shortly.", 503, "wallet_unavailable");
-    }
-    const target = multi.earlier.find(
-      (e) =>
-        e.address.toLowerCase() === parsed.data.address.toLowerCase() && e.blockchain === parsed.data.blockchain
-    );
-    if (!target) return err(res, "That wallet isn't one of yours, or it's empty.", 404, "wallet_not_found");
-    if (target.walletId) return ok(res, { data: { alreadyRegistered: true } });
-
-    const type = target.accountType?.toUpperCase() === "SCA" ? "SCA" : "EOA";
+    const f = await findMove(dbId, parsed.data.address, parsed.data.blockchain);
+    if ("refusal" in f) return err(res, f.refusal!.message, f.refusal!.status, f.refusal!.code);
+    const move = newMove(f.source.chain.id, f.from.address, f.to.address, f.from.usdc);
     const { userToken, encryptionKey } = await getCircleUserToken(dbId);
-    const { challengeId } = await createCircleWalletForExistingUser(userToken, [target.blockchain], type);
-    console.log(`[portal/wallet/earlier] ${dbId} registering ${type} ${target.address} on ${target.blockchain}`);
-    return ok(res, {
-      data: { userToken, encryptionKey, challengeId, appId: process.env.NEXT_PUBLIC_CIRCLE_APP_ID },
-    });
+    const { challengeId } = await createCircleTypedDataChallenge(
+      userToken,
+      f.from.signWalletId,
+      await moveTypedData(f.source, move),
+      `Move ${formatUsdc(f.from.usdc)} USDC to your current wallet`
+    );
+    return ok(res, { data: { move, userToken, encryptionKey, challengeId, appId: process.env.NEXT_PUBLIC_CIRCLE_APP_ID } });
   } catch (e) {
-    return serverError(res, "portal/wallet/circle/earlier/register", e, "We couldn't set up that wallet.");
+    return serverError(res, "portal/wallet/circle/earlier/move", e, "We couldn't start that transfer. No money moved.");
+  }
+});
+
+const moveSchema = z.object({
+  blockchain: z.string(),
+  signature: z.string().regex(/^0x[0-9a-fA-F]{130}$/),
+  move: z.object({
+    chainId: z.number().int(),
+    from: z.string().regex(/^0x[0-9a-fA-F]{40}$/),
+    to: z.string().regex(/^0x[0-9a-fA-F]{40}$/),
+    value: z.string().regex(/^\d{1,30}$/),
+    validBefore: z.string().regex(/^\d{1,12}$/),
+    nonce: z.string().regex(/^0x[0-9a-fA-F]{64}$/),
+  }),
+});
+
+portalRouter.post("/wallet/circle/earlier/submit", async (req, res) => {
+  const dbId = (req as PortalRequest).merchantDbId;
+  const parsed = moveSchema.safeParse(req.body);
+  if (!parsed.success) return err(res, "Your wallet returned a signature we can't use. No money moved.", 400, "bad_signature");
+  const move = parsed.data.move as Move;
+  const signature = parsed.data.signature as Hex;
+  try {
+    const f = await findMove(dbId, move.from, parsed.data.blockchain);
+    if ("refusal" in f) return err(res, f.refusal!.message, f.refusal!.status, f.refusal!.code);
+    // Sweep pays to submit this, so only what the first route offered: all of
+    // it, to their current wallet.
+    if (
+      move.chainId !== f.source.chain.id ||
+      move.to.toLowerCase() !== f.to.address.toLowerCase() ||
+      BigInt(move.value) !== f.from.usdc
+    ) {
+      return err(res, "That transfer no longer matches your wallets. Please start again.", 409, "move_changed");
+    }
+    if (!(await signedByHolder(f.source, move, signature))) {
+      console.error(`[portal/wallet/earlier] ${dbId} signature is not ${move.from}'s on ${f.source.key}`);
+      return err(res, "Your wallet's signature didn't match. No money moved. Please contact support.", 400, "bad_signature");
+    }
+    const result = (await runAndWait("wallet.move", { move, signature }, 60_000)) as MoveResult | null;
+    if (!result) return ok(res, { data: { status: "pending" } });
+    if (!result.moved) {
+      return err(res, "The transfer didn't go through. Your money is still in your earlier wallet.", 502, "move_failed");
+    }
+    return ok(res, { data: { status: "moved", txHash: result.txHash } });
+  } catch (e) {
+    return serverError(res, "portal/wallet/circle/earlier/submit", e, "We couldn't confirm that transfer. Refresh to see your balance.");
   }
 });
 
@@ -3444,8 +3498,8 @@ portalRouter.get("/wallet/circle/balance", async (req, res) => {
             walletId: e.walletId,
             address: e.address,
             usdcBalance: formatUsdc(e.usdc),
-            // Only smart accounts are covered by Gas Station.
-            needsGas: e.accountType?.toUpperCase() !== "SCA",
+            // Signed by the wallet, sent by us: works where Circle can't send.
+            canMove: e.accountType?.toUpperCase() !== "SCA",
           })),
           // Named so the dashboard can say WHY a chain shows nothing.
           missingChains: multi.missing,

@@ -54,6 +54,9 @@ const REVERTS = "0x60006000fd" as Hex;
 // Also counts, and costs more the longer its input: two transfers cost more than
 // one, as on the real contract.
 const COSTLY = "0x6001600054016000553660051c5b8015601d5780805560019003600d565b00" as Hex;
+// USDC as far as signed transfers go: balances, and one-use authorizations
+// checked with ecrecover. solc 0.8.24, optimized.
+const SIGNED_TOKEN = "0x608060405234801561001057600080fd5b50600436106100625760003560e01c806306fdde031461006757806340c10f191461009957806354fd4d50146100ae57806370a08231146100cb578063e3ee160e146100f9578063e94a01021461010c575b600080fd5b6040805180820190915260048152635553444360e01b60208201525b6040516100909190610407565b60405180910390f35b6100ac6100a7366004610472565b61014a565b005b6040805180820190915260018152601960f91b6020820152610083565b6100eb6100d936600461049c565b60006020819052908152604090205481565b604051908152602001610090565b6100ac6101073660046104be565b61017b565b61013a61011a366004610472565b600160209081526000928352604080842090915290825290205460ff1681565b6040519015158152602001610090565b6001600160a01b0382166000908152602081905260408120805483929061017290849061055c565b90915550505050565b854211801561018957508442105b80156101b957506001600160a01b038916600090815260016020908152604080832087845290915290205460ff16155b6101c257600080fd5b604080517f8b73c3c69bb8fe3d512ecc4cf759cc79239f7b179b0ffacaa9a75d522b39400f6020808301919091527fd6aca1be9729c13d677335161321649cccae6a591554772516700f986f942eaa828401527fad7c5bef027816a800da1736444fb58a807ef4c9603b7848673f7e3a68eb14a560608301524660808301523060a0808401919091528351808403909101815260c0830184528051908201207f7c7c6cdb67a18743f49ec6fa9b35f50d52ed05cbed4cc592e13b44501c1a226760e08401526001600160a01b038d81166101008501819052908d1661012085015261014084018c905261016084018b905261018084018a90526101a08085018a9052855180860390910181526101c085019095528451949092019390932061190160f01b6101e08401526101e283018490526102028301819052916001906102220160408051601f198184030181528282528051602091820120600084529083018083525260ff891690820152606081018790526080810186905260a0016020604051602081039080840390855afa158015610362573d6000803e3d6000fd5b505050602060405103516001600160a01b03161461037f57600080fd5b6001600160a01b038b1660008181526001602081815260408084208b85528252808420805460ff19169093179092559282529181905290812080548b92906103c8908490610575565b90915550506001600160a01b038a16600090815260208190526040812080548b92906103f590849061055c565b90915550505050505050505050505050565b60006020808352835180602085015260005b8181101561043557858101830151858201604001528201610419565b506000604082860101526040601f19601f8301168501019250505092915050565b80356001600160a01b038116811461046d57600080fd5b919050565b6000806040838503121561048557600080fd5b61048e83610456565b946020939093013593505050565b6000602082840312156104ae57600080fd5b6104b782610456565b9392505050565b60008060008060008060008060006101208a8c0312156104dd57600080fd5b6104e68a610456565b98506104f460208b01610456565b975060408a0135965060608a0135955060808a0135945060a08a0135935060c08a013560ff8116811461052657600080fd5b8093505060e08a013591506101008a013590509295985092959850929598565b634e487b7160e01b600052601160045260246000fd5b8082018082111561056f5761056f610546565b92915050565b8181038181111561056f5761056f61054656" as Hex;
 const RICH = "0x640fffffffff60005260206000f3" as Hex; // every balance is plenty
 
 async function main() {
@@ -379,12 +382,12 @@ async function main() {
   test("a payout wallet replaced by a newer one: its money shows, can be withdrawn, and payments can move", async () => {
     // Circle, as it answered for a real merchant: an older wallet with the money,
     // a newer smart account without it, both on one chain.
-    const OLD = "0x00000000000000000000000000000000000a11ce", NEW = "0x00000000000000000000000000000000000b0b00";
+    const holder = privateKeyToAccount(`0x${"5a".repeat(32)}`); const OLD = holder.address, NEW = "0x00000000000000000000000000000000000b0b00";
     const oldId = "11111111-1111-4111-8111-111111111111", newId = "22222222-2222-4222-8222-222222222222";
     const chainCode = getSourceChain("base").circle;
     let transfer: Record<string, unknown> | undefined;
     // As it was in October: registered on Arc alone, with its money on Base.
-    let oldRegistered = false, registration: Record<string, unknown> | undefined;
+    let oldRegistered = false, toSign: Record<string, unknown> | undefined;
     const usdcToken = { token: { id: "tok", name: "USDC", symbol: "USDC", blockchain: chainCode, decimals: 6 }, amount: "1.95", updateDate: "" };
     circle = (path, body) => {
       if (path.endsWith("/users/token")) return { userToken: "u", encryptionKey: "k" };
@@ -395,7 +398,7 @@ async function main() {
       ] };
       if (path.endsWith(`${oldId}/balances`)) return { tokenBalances: [usdcToken] };
       if (path.endsWith("/balances")) return { tokenBalances: [] };
-      if (path.endsWith("/user/wallets")) { registration = body; return { challengeId: "r" }; }
+      if (path.endsWith("/user/sign/typedData")) { toSign = body; return { challengeId: "r" }; }
       if (path.endsWith("/transactions/transfer")) { transfer = body; return { challengeId: "c" }; }
       return null;
     };
@@ -410,18 +413,43 @@ async function main() {
       return { status: r.status, json: (await r.json()) as any };
     };
     try {
+      await chain.setCode({ address: usdc, bytecode: SIGNED_TOKEN });
+      const abi = (await import("viem")).parseAbi(["function mint(address,uint256)", "function balanceOf(address) view returns (uint256)"]);
+      const holds = (a: string) => chain.readContract({ address: usdc, abi, functionName: "balanceOf", args: [a as Hex] });
+      await chain.writeContract({ account: relayer, chain: null, address: usdc, abi, functionName: "mint", args: [OLD, 1_950_000n] });
+      await chain.mine({ blocks: 1 });
+
       const before = (await call("GET", "balance?refresh=1")).json.data.earlierWallets;
       assert.deepEqual(before.map((e: any) => [e.address, e.blockchain, e.walletId]), [[OLD, chainCode, null]]);
-      assert.ok(Number(before[0].usdcBalance) > 0, "read from the chain");
-      assert.equal((await call("POST", "earlier/register", { address: PAYER, blockchain: chainCode })).status, 404);
-      assert.equal(registration, undefined);
-      assert.equal((await call("POST", "earlier/register", { address: OLD, blockchain: chainCode })).status, 200);
-      assert.deepEqual([registration!.blockchains, registration!.accountType, registration!.count], [[chainCode], "EOA", 1]);
+      assert.equal(before[0].usdcBalance, "1.95", "read from the chain");
+      assert.equal((await call("POST", "earlier/move", { address: PAYER, blockchain: chainCode })).status, 404);
+      assert.equal(toSign, undefined);
+      const { move } = (await call("POST", "earlier/move", { address: OLD, blockchain: chainCode })).json.data;
+      assert.equal(toSign!.walletId, "44444444-4444-4444-8444-444444444444");
+      assert.deepEqual([move.to, move.value], [(await import("viem")).getAddress(NEW), "1950000"]);
+      const signature = await holder.signTypedData(JSON.parse(toSign!.data as string));
+      const submit = (m2: object, sig: string) => call("POST", "earlier/submit", { move: { ...move, ...m2 }, signature: sig, blockchain: chainCode });
+      // Anywhere else, any other amount, or anyone else's signature: refused, nothing queued.
+      assert.equal((await submit({ to: PAYER }, signature)).json.error.code, "move_changed");
+      assert.equal((await submit({ value: "1" }, signature)).json.error.code, "move_changed");
+      assert.equal((await submit({}, await batcher.signTypedData(JSON.parse(toSign!.data as string)))).json.error.code, "bad_signature");
+      assert.equal(await prisma.job.count({ where: { kind: "wallet.move" } }), 0);
+
+      const sending = submit({}, signature);
+      let job; while (!(job = (await claimJobs("settlement", 5)).find((j) => j.kind === "wallet.move"))) await new Promise((r) => setTimeout(r, 200));
+      await runJob(job);
+      assert.equal((await sending).json.data.status, "moved");
+      assert.deepEqual([await holds(OLD), await holds(NEW)], [0n, 1_950_000n]);
+      // Twice, as after a crash: the token already used it, so nothing is sent.
+      const { executeMove } = await import("../../src/lib/earlier-wallet");
+      assert.deepEqual(await executeMove(move, signature), { moved: true, txHash: null });
+      assert.deepEqual((await call("GET", "balance?refresh=1")).json.data.earlierWallets, []);
+      await chain.setCode({ address: usdc, bytecode: RICH });
       oldRegistered = true;
 
       const seen = (await call("GET", "balance?refresh=1")).json.data;
       assert.deepEqual([seen.usdcBalance, seen.address, seen.payoutAddress], ["0", NEW, OLD]);
-      assert.deepEqual(seen.earlierWallets, [{ blockchain: chainCode, walletId: oldId, address: OLD, usdcBalance: "1.95", needsGas: true }]);
+      assert.deepEqual(seen.earlierWallets, [{ blockchain: chainCode, walletId: oldId, address: OLD, usdcBalance: "1.95", canMove: true }]);
 
       const to = "0x00000000000000000000000000000000000de57a";
       assert.equal((await call("POST", "withdraw", { destinationAddress: to, amount: "1.95", walletId: "33333333-3333-4333-8333-333333333333" })).status, 404);
@@ -441,7 +469,7 @@ async function main() {
       await prisma.renewalDelegation.delete({ where: { id: g.id } });
       assert.equal((await call("POST", "use-current")).json.data.changed, true);
       assert.equal(await saved(), NEW);
-    } finally { server.close(); }
+    } finally { server.close(); await chain.setCode({ address: usdc, bytecode: RICH }); }
   });
   test("webhooks: two workers never send the same delivery, and a failure is retried", async () => {
     await prisma.webhookDelivery.updateMany({ data: { nextRetryAt: null } });

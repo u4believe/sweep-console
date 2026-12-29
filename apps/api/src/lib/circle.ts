@@ -210,8 +210,7 @@ export async function createCircleWalletChallenge(
  */
 export async function createCircleWalletForExistingUser(
   userToken: string,
-  blockchains?: string[],
-  accountType: "EOA" | "SCA" = creatorAccountType()
+  blockchains?: string[]
 ): Promise<{ challengeId: string }> {
   const { randomUUID } = await import("crypto");
   return circlePost<{ challengeId: string }>(
@@ -221,7 +220,7 @@ export async function createCircleWalletForExistingUser(
       blockchains: blockchains?.length ? blockchains : circleBlockchains(),
       // One wallet PER BLOCKCHAIN named, not one wallet in total — Circle
       // returns a record per chain, all sharing the account's single address.
-      accountType,
+      accountType: creatorAccountType(),
       count: 1,
     },
     userToken
@@ -395,6 +394,20 @@ export async function createCircleTransferChallenge(
   );
 }
 
+/** Ask the creator to sign EIP-712 data with their PIN. The SDK gets the signature. */
+export async function createCircleTypedDataChallenge(
+  userToken: string,
+  walletId: string,
+  data: unknown,
+  memo: string
+): Promise<{ challengeId: string }> {
+  return circlePost<{ challengeId: string }>(
+    "/v1/w3s/user/sign/typedData",
+    { walletId, data: JSON.stringify(data), memo },
+    userToken
+  );
+}
+
 /** The chain this deployment registers wallets on and expects balances from. */
 export function circleBlockchain(): string {
   return CIRCLE_BLOCKCHAIN;
@@ -515,8 +528,10 @@ export async function readCreatorWalletChains(merchantDbId: string): Promise<
        */
       earlier: {
         blockchain: string;
-        /** Null until the wallet is registered on this chain. */
+        /** Null when the wallet is not registered on this chain. */
         walletId: string | null;
+        /** A record of the same address on some chain, to sign with. */
+        signWalletId: string;
         address: string;
         accountType: string | null;
         usdc: bigint;
@@ -614,8 +629,8 @@ export async function readCreatorWalletChains(merchantDbId: string): Promise<
    * while the dashboard showed zero. It was made in October, when wallets were
    * registered on Arc alone, so Circle has no Base wallet for it even though an
    * EOA's address is the same on every chain and its money is on Base. Hence
-   * the chain itself is asked, not only Circle. No walletId means it has to be
-   * registered on that chain before Circle can send from it.
+   * the chain itself is asked, not only Circle. With no walletId Circle
+   * cannot send from it there, only sign: see lib/earlier-wallet.ts.
    */
   const current = new Set(chains.map((c) => c.address.toLowerCase()));
   const others = wallets.filter(
@@ -654,6 +669,7 @@ export async function readCreatorWalletChains(merchantDbId: string): Promise<
         return {
           blockchain: src.circle,
           walletId: here?.id ?? null,
+          signWalletId: w.id,
           address: w.address,
           accountType: w.accountType ?? null,
           usdc,
