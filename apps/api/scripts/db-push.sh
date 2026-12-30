@@ -9,11 +9,17 @@
 # dies on `column "x" of relation "y" already exists` — the deploy fails over a
 # migration that in fact succeeded.
 #
+# They now take turns (db-lock.cjs), which avoids that. What follows is for
+# when the lock could not be had.
+#
 # So: push, and if the push fails, pass only when the database already matches
 # the datamodel. A real fault — a bad schema, an unreachable database, a change
 # that did not land — leaves a difference, and the diff fails the build as
 # before. The only thing forgiven is losing the race.
 set -e
+
+# Take turns first: db-lock.cjs calls back here once it is this service's turn.
+[ -n "$DB_PUSH_LOCKED" ] || exec node scripts/db-lock.cjs
 
 SCHEMA=../web/prisma/schema.prisma
 CONSTRAINTS=../web/prisma/constraints.sql

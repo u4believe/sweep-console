@@ -1344,3 +1344,15 @@ model Job {
   @@index([queue, network, status, runAt])
   @@map("jobs")
 }
+
+/// Requests counted per caller, shared by every copy of the API.
+/// Written only by middleware/sharedStore.ts; rows are swept once expired.
+model RateLimit {
+  /// network : limiter : hash of the address or key
+  id      String   @id
+  hits    Int
+  resetAt DateTime
+
+  @@index([resetAt])
+  @@map("rate_limits")
+}

@@ -35,5 +35,26 @@ ok "split: both queues are worked" "$(sql "select id,status from jobs order by i
 ok "split: payments by settlement, not the API" "$(grep -c 'none vanished' "$T/w")/$(grep -c 'none vanished' "$T/a")" "1/0"
 ok "split: events works only events, with no renewal schedule" "$(grep -c 'working events on' "$T/e")/$(grep -c 'Cron jobs registered' "$T/e")/$(grep -c 'Cron jobs registered' "$T/w")" "1/0/1"
 ok "split: the API works nothing" "$(grep -c 'works no queues' "$T/a")" 1
-[ $fail = 0 ] || { echo "--- worker"; tail -5 "$T/w"; echo "--- events"; tail -8 "$T/e"; echo "--- api"; tail -8 "$T/a"; echo "$BODY" | cut -c1-300; }
+# A second copy of the API, with the limits shared as they are on Live.
+kill $A; wait $A 2>/dev/null
+for n in 1 2; do
+  RATE_LIMIT_SHARED=true SIGNER_ADDRESSES="$ADDR" JOB_QUEUES=none PORT=1810$n node dist/index.js > "$T/a$n" 2>&1 & eval "A$n=$!"
+done
+A="$A1 $A2"
+for n in 1 2; do for _ in $(seq 60); do curl -sf localhost:1810$n/health >/dev/null && break; sleep 0.25; done; done
+login() { curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d '{"email":"no@example.test","password":"wrong-password"}' localhost:1810$1/auth/login; }
+for i in $(seq 10); do login 1 >/dev/null; login 2 >/dev/null; done
+ok "copies: 20 failed sign-ins across both use up the limit on each" "$(login 1)/$(login 2)" "429/429"
+# Half a request, then SIGTERM, then the other half.
+SENT=$(node -e 'const r=require("http").request({port:18101,path:"/client-errors",method:"POST",headers:{"content-type":"text/plain","content-length":10}},x=>{console.log(x.statusCode);process.exit(0)});r.on("error",e=>{console.log(e.code);process.exit(0)});r.write("hello");setTimeout(()=>process.kill(+process.argv[1],"SIGTERM"),400);setTimeout(()=>r.end("world"),1500)' "$A1")
+ok "copies: a stopping copy finishes what it was answering, the other carries on" "$SENT/$(curl -s -o /dev/null -w '%{http_code}' localhost:18102/health)" "204/200"
+for _ in $(seq 20); do kill -0 "$A1" 2>/dev/null || break; sleep 0.25; done
+ok "copies: and then it stops" "$(kill -0 "$A1" 2>/dev/null && echo running || echo stopped)" stopped
+# Three services building at once, with a table to create.
+sql "drop table rate_limits" >/dev/null
+P=; for n in 1 2 3; do PATH="$PWD/node_modules/.bin:$PATH" sh scripts/db-push.sh > "$T/p$n" 2>&1 & P="$P $!"; done
+R=; for p in $P; do wait "$p"; R="$R$?"; done
+ok "deploys: three at once take turns and all succeed" "$R/$(cat "$T"/p? | grep -c 'push failed')/$(cat "$T"/p? | grep -c 'constraints applied')" "000/0/3"
+ok "deploys: they did wait for each other" "$([ "$(cat "$T"/p? | grep -c 'waiting for it')" -ge 1 ] && echo yes)" yes
+[ $fail = 0 ] || { echo "--- worker"; tail -5 "$T/w"; echo "--- events"; tail -8 "$T/e"; echo "--- api"; tail -8 "$T/a"; tail -5 "$T"/a[12]; tail -6 "$T"/p?; echo "$BODY" | cut -c1-300; }
 exit $fail

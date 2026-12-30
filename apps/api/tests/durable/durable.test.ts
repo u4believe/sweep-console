@@ -432,6 +432,24 @@ async function main() {
     assert.deepEqual(await together(1, () => go("totp", authenticator.generate(secret))), { 429: 1 });
     await s.disableTotp(merchant.id); await prisma.merchantChallenge.deleteMany();
   });
+  test("two API copies share one count, and a database outage does not unlimit it", async () => {
+    const { SharedStore } = await import("../../src/middleware/sharedStore");
+    const opts = { windowMs: 60_000 } as never;
+    const [a, b] = [new SharedStore("t"), new SharedStore("t")]; a.init(opts); b.init(opts);
+    const hits = await Promise.all([...Array(30)].map((_, i) => (i % 2 ? a : b).increment("1.2.3.4")));
+    assert.deepEqual(hits.map((h) => h.totalHits).sort((x, y) => x - y), [...Array(30)].map((_, i) => i + 1));
+    const left = hits[0]!.resetTime!.getTime() - Date.now();
+    assert.ok(left > 50_000 && left <= 61_000, `window ends in ${left} ms`);
+    await a.decrement("1.2.3.4"); assert.equal((await b.increment("1.2.3.4")).totalHits, 30);
+    assert.equal((await a.increment("other")).totalHits, 1);
+    assert.equal(await prisma.rateLimit.count({ where: { id: { contains: "1.2.3.4" } } }), 0);
+    await prisma.rateLimit.updateMany({ data: { resetAt: new Date(Date.now() - 120_000) } });
+    assert.equal((await b.increment("1.2.3.4")).totalHits, 1);
+    await a.sweep(); assert.equal(await prisma.rateLimit.count(), 1);
+    const down = () => Promise.reject(new Error("database is down"));
+    const c = new SharedStore("t", { $queryRaw: down, $executeRaw: down } as never); c.init(opts);
+    await c.increment("x"); assert.equal((await c.increment("x")).totalHits, 2);
+  });
   test("events stopping is noticed, late webhooks included", async () => {
     const { checkQueueIsMoving } = await import("../../src/lib/jobs/watch");
     await prisma.job.deleteMany({ where: { queue: "events" } });

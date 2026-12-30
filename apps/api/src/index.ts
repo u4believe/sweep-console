@@ -25,6 +25,7 @@ import { devRouter } from "./routes/dev";
 import { IS_DEV, DEV_ROUTES_ENABLED } from "./lib/env";
 import { circleWebhooksRouter } from "./routes/circle-webhooks";
 import { apiLimiter, authLimiter, clientErrorLimiter } from "./middleware/rateLimit";
+import { limitsAreShared } from "./middleware/sharedStore";
 import { logSignerSetup } from "./lib/chain/signers";
 import { queuesFor, startJobWorker } from "./lib/jobs/worker";
 import { startBillingEngine } from "./billing/scheduler";
@@ -166,8 +167,14 @@ app.post("/client-errors", clientErrorLimiter, express.text({ limit: "2kb", type
   res.status(204).end();
 });
 
-// Health check
+/**
+ * Is this copy able to answer? Railway asks each copy, sends traffic only to
+ * those that say yes, and restarts one that keeps failing. So it must not ask
+ * the database: an outage there would restart every copy and fix nothing.
+ */
+let shuttingDown = false;
 app.get("/health", (_req, res) => {
+  if (shuttingDown) return void res.status(503).json({ status: "stopping" });
   res.json({ status: "ok", ts: new Date().toISOString() });
 });
 
@@ -289,7 +296,9 @@ async function start() {
   const queues = queuesFor("api");
   logSignerSetup(queues.includes("settlement"));
   const server = app.listen(PORT, () => {
-    console.log(`[api] Sweep Console API running on port ${PORT} (node ${process.version})`);
+    console.log(`[api] Sweep Console API running on port ${PORT} (node ${process.version})` +
+      (process.env.RAILWAY_REPLICA_ID ? ` copy=${process.env.RAILWAY_REPLICA_ID.slice(0, 8)}` : "") +
+      ` limits=${limitsAreShared() ? "shared" : "in memory"}`);
     // Whether upgrade gas is covered, and the gas wallet's balances. Async and
     // never fatal: it reads four chains, and a slow RPC must not delay boot.
     void logGasTopUpStatus(queues.includes("settlement"));
@@ -322,12 +331,14 @@ async function start() {
   // Release DB connections on shutdown. `tsx watch` SIGTERMs the old process on
   // every file change; without this the connections linger on the pooler and,
   // after enough restarts, exhaust its limit (Prisma P2024: pool timeout).
-  let shuttingDown = false;
   const shutdown = async (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[api] ${signal} — closing server + DB connections`);
-    server.close();
+    // Let requests already here finish. Someone may be part-way through paying,
+    // and another copy cannot pick up a half-answered request.
+    const answered = new Promise<void>((done) => server.close(() => done()));
+    await Promise.race([answered, new Promise((r) => setTimeout(r, 20_000))]);
     // This exited at once, killing any charge that was mid-collection. Jobs now
     // survive that, but finishing one is better than resuming it.
     await stopJobs(20_000);

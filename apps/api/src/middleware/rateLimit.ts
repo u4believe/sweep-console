@@ -9,15 +9,14 @@
 // USDC from every mandate the merchant holds. Limits are cheap now and awkward to
 // retrofit under load, so they go in ahead of the endpoint that needs them.
 //
-// SCOPE: the default store counts in memory, per process. With one instance that
-// is exact; with several, the effective ceiling multiplies by the instance count.
-// It still turns "unbounded" into "bounded", which is the point — but a shared
-// store (Redis, or a Postgres-backed counter) is the upgrade if this ever runs on
-// more than one replica AND the limits need to be exact rather than indicative.
+// SCOPE: on Live the counts are kept in Postgres and shared by every copy of the
+// API (see sharedStore.ts). Elsewhere, and for browser error reports, where a
+// loose limit costs a log line, they are counted in memory per process.
 
 import rateLimit, { ipKeyGenerator, type Options } from "express-rate-limit";
 import type { Request } from "express";
 import { clientIp } from "../lib/client-ip";
+import { storeFor } from "./sharedStore";
 
 /// Callers are told what happened and when to come back, in the same error shape
 /// every other route returns, so a client parses one thing.
@@ -70,6 +69,7 @@ function ipKey(req: Request): string {
 /// during ordinary use trains people to retry harder.
 export const apiLimiter = rateLimit({
   ...base,
+  ...storeFor("api"),
   windowMs: 60_000,
   limit: 300,
   keyGenerator: byApiKeyOrIp,
@@ -84,6 +84,7 @@ export const apiLimiter = rateLimit({
  */
 export const authLimiter = rateLimit({
   ...base,
+  ...storeFor("auth"),
   windowMs: 15 * 60_000,
   limit: 20,
   skipSuccessfulRequests: true, // only failures count, so a busy legitimate user is unaffected
@@ -102,6 +103,7 @@ export const authLimiter = rateLimit({
  */
 export const chargeLimiter = rateLimit({
   ...base,
+  ...storeFor("charge"),
   windowMs: 60_000,
   limit: 60,
   keyGenerator: byApiKeyOrIp,
