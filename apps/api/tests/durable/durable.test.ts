@@ -601,6 +601,103 @@ async function main() {
       assert.equal(await saved(), NEW);
     } finally { server.close(); await chain.setCode({ address: usdc, bytecode: RICH }); }
   });
+  test("dashboard: figures and lists cover every row, for this merchant and mode only", async () => {
+    const express = (await import("express")).default; const cookies = (await import("cookie-parser")).default; const jwt = (await import("jsonwebtoken")).default;
+    const { portalRouter } = await import("../../src/routes/portal");
+    const server = await new Promise<http.Server>((r) => { const x = express().use(cookies(), express.json()).use("/portal", portalRouter).listen(0, "127.0.0.1", () => r(x)); });
+    const [mine, other] = await Promise.all(["da", "db"].map((k) => prisma.merchant.create({ data: { merchantId: k, email: `${k}@example.test`, name: k, webhookSecret: "s" } })));
+    const cookie = `sweep_session=${jwt.sign({ merchantId: "da", dbId: mine!.id, email: mine!.email, name: "da" }, "test")}`;
+    const get = async (path: string) => {
+      const r = await fetch(`http://127.0.0.1:${(server.address() as { port: number }).port}/portal/${path}`, { headers: { cookie } });
+      return { status: r.status, json: (await r.json()) as any };
+    };
+    try {
+      const HOUR = 3_600_000, now = Date.now(), soon = new Date(now + 48 * HOUR);
+      const seed = async (merchantId: string, isTestMode: boolean, tag: string, subs: number, pays: number) => {
+        const p = await prisma.plan.create({ data: { planId: `p${tag}`, merchantId, name: tag, amount: 1n, interval: "monthly", isTestMode } });
+        // The oldest subscriptions renew first, so a "newest 50" reading misses them.
+        // All share one creation time, so paging has to settle ties.
+        await prisma.subscription.createMany({ data: Array.from({ length: subs }, (_, i) => ({
+          id: `${tag}${String(i).padStart(5, "0")}`, subscriptionId: `sub_${tag}${i}`, merchantId, planId: p.id, externalRef: `${i}`, walletAddress: PAYER, activationMethod: "wallet", isTestMode,
+          status: i % 4 === 3 ? "cancelled" : "active", createdAt: new Date(now - HOUR), currentPeriodStart: new Date(now),
+          currentPeriodEnd: i % 4 === 3 ? new Date(now) : i < 4 ? soon : new Date(soon.getTime() + 240 * HOUR),
+        })) });
+        await prisma.payment.createMany({ data: Array.from({ length: pays }, (_, i) => ({
+          paymentId: `pay_${tag}${i}`, merchantId, subscriptionId: `${tag}00000`, amount: 1_000_000n, isTestMode, chain: "base",
+          status: i % 10 === 9 ? "failed" : "succeeded", type: i === 0 ? "refund" : i === 1 ? "initial" : "renewal",
+          createdAt: new Date(now - (i === 2 ? 40 * 24 : 2) * HOUR),
+        })) });
+      };
+      await seed(mine!.id, true, "A", 130, 2500);
+      await seed(mine!.id, false, "L", 7, 11);
+      await seed(other!.id, true, "O", 7, 11);
+      const mdt = await prisma.mandate.create({ data: { mandateId: "mdt_da", merchantId: mine!.id, externalRef: "u", maxAmount: 1n, periodDuration: MONTH, interval: "monthly", sessionToken: "da", expiresAt: soon, linkExpiresAt: soon, isTestMode: true } });
+      await prisma.charge.createMany({ data: Array.from({ length: 60 }, (_, i) => ({ chargeId: `chg_da${i}`, merchantId: mine!.id, mandateId: mdt.id, amount: 3_000_000n, status: i < 55 ? "succeeded" : "failed", isTestMode: true })) });
+
+      const total = async (q: string) => (await get(`dashboard/chart${q}`)).json.data.reduce((n: number, r: { amount: number }) => n + r.amount, 0);
+      // 2,500 less 250 failed, the refund, and the one from 40 days ago.
+      assert.equal(await total(""), 2_248_000_000);
+      assert.equal(await total("?source=rail"), 165_000_000);
+      const dash = (await get("dashboard")).json.data;
+      assert.deepEqual([dash.activeSubs, dash.renewals.length, dash.renewals[0].count], [98, 1, 3]);
+      assert.ok(Math.abs(Date.parse(dash.renewals[0].at) - soon.getTime()) < 900_000);
+
+      const all = async (path: string) => {
+        const first = (await get(`${path}&page=1&summary=1`)).json; const seen: string[] = first.data.map((x: { id: string }) => x.id);
+        for (let i = 2; i <= first.pages; i++) seen.push(...(await get(`${path}&page=${i}`)).json.data.map((x: { id: string }) => x.id));
+        return { first, seen: seen.length, unique: new Set(seen).size };
+      };
+      const subs = await all("subscriptions?limit=10");
+      assert.deepEqual([subs.first.data.length, subs.first.pages, subs.first.total, subs.seen, subs.unique], [10, 13, 130, 130, 130]);
+      assert.deepEqual(subs.first.counts, { active: 98, cancelled: 32, all: 130 });
+      const gone = await all("subscriptions?limit=10&status=cancelled");
+      assert.deepEqual([gone.first.pages, gone.seen, gone.unique], [4, 32, 32]);
+      const pays = await all("payments?limit=100");
+      assert.deepEqual([pays.first.pages, pays.first.total, pays.seen, pays.unique], [25, 2499, 2499, 2499]);
+      assert.deepEqual(pays.first.totals, { settled: 2_249_000_000, renewals: 2498, initial: 1, failed: 250 });
+      // Past the end is the last page; nonsense is the first; neither is an error.
+      const last = (await get("subscriptions?limit=10&page=999")).json;
+      assert.deepEqual([last.page, last.data.length, last.counts], [13, 10, undefined]);
+      assert.equal((await get("payments?page=-4")).json.page, 1);
+      assert.equal((await get("payments?page=x")).json.page, 1);
+    } finally { server.close(); }
+  });
+  test("withdrawals: Circle's own notices put one on the dashboard, whichever chain it left", async () => {
+    const { generateKeyPairSync, sign } = await import("node:crypto");
+    const express = (await import("express")).default; const { circleWebhooksRouter } = await import("../../src/routes/circle-webhooks");
+    const keys = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const m = await prisma.merchant.create({ data: { merchantId: "wd", email: "wd@example.test", name: "WD", webhookSecret: "s", circleWalletId: "the-one-id-we-store" } });
+    circle = (path) =>
+      path.includes("/notifications/publicKey/") ? { publicKey: keys.publicKey.export({ format: "der", type: "spki" }).toString("base64") }
+      : path.endsWith("/tokens/usdc") ? { token: { symbol: "USDC" } } : path.endsWith("/tokens/other") ? { token: { symbol: "EURC" } }
+      : path.endsWith("/wallets/no-user") ? { wallet: { id: "no-user", userId: m.id } } : null;
+    const server = await new Promise<http.Server>((r) => { const x = express().use("/", circleWebhooksRouter).listen(0, "127.0.0.1", () => r(x)); });
+    // Exactly the fields Circle documents: no `token`, no `operation`.
+    const notice = async (over: Record<string, unknown>, key = keys.privateKey) => {
+      const body = JSON.stringify({ notificationId: id("n"), notificationType: "transactions.outbound", notification: {
+        id: "t1", walletId: "another-chain", userId: `${m.id}_sca`, blockchain: "BASE-SEPOLIA", tokenId: "usdc", amounts: ["1.95"], destinationAddress: CREATOR, state: "INITIATED", transactionType: "OUTBOUND", ...over } });
+      await fetch(`http://127.0.0.1:${(server.address() as { port: number }).port}/`, { method: "POST", headers: { "content-type": "application/json", "x-circle-key-id": "k", "x-circle-signature": sign("sha256", Buffer.from(body), key).toString("base64") }, body });
+      await new Promise((r) => setTimeout(r, 250)); // it answers first and records after
+    };
+    const rows = () => prisma.walletWithdrawal.findMany({ where: { merchantId: m.id }, orderBy: { createdAt: "asc" } });
+    try {
+      await notice({});
+      await notice({ state: "COMPLETE", txHash: "0xt1" });
+      await notice({ state: "SENT", txHash: "0xt1" }); // late
+      let [w, ...rest] = await rows();
+      assert.deepEqual([rest.length, w!.state, w!.amount, w!.txHash, w!.chain, w!.isTestMode, !!w!.confirmedAt], [0, "COMPLETE", 1_950_000n, "0xt1", "base", true, true]);
+      await notice({ id: "t2", state: "FAILED" }); // never reached the chain, so no hash
+      await notice({ id: "t3", userId: undefined, walletId: "no-user", state: "SENT", txHash: "0xt3" });
+      assert.deepEqual((await rows()).map((x) => x.state), ["COMPLETE", "FAILED", "SENT"]);
+      // Not a withdrawal, not USDC, not signed by Circle, and a cross-chain one, which has its own row.
+      const deposit = "0x00000000000000000000000000000000000000Aa";
+      await prisma.crossChainPayout.create({ data: { payoutId: "cxp", merchantId: m.id, isTestMode: true, fromChain: "base", toChain: "sol", asset: "USDC", amount: 1n, recipient: "r", refundTo: CREATOR, depositAddress: deposit, quotedOut: 1n, minOut: 1n, withdrawFee: 0n, deadline: new Date(), status: "depositing" } });
+      await notice({ id: "t4", tokenId: null }); await notice({ id: "t5", tokenId: "other" });
+      await notice({ id: "t6" }, generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey);
+      await notice({ id: "t7", destinationAddress: deposit.toLowerCase() });
+      assert.equal((await rows()).length, 3);
+    } finally { server.close(); }
+  });
   test("webhooks: two workers never send the same delivery, and a failure is retried", async () => {
     await prisma.webhookDelivery.updateMany({ data: { nextRetryAt: null } });
     const e = await prisma.webhookEndpoint.findFirstOrThrow();

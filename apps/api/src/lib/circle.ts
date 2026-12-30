@@ -243,6 +243,8 @@ export interface CircleWallet {
    * read a balance from one wallet and withdraw from another.
    */
   accountType?: string;
+  /** The Circle user it belongs to; the same for a merchant on every chain. */
+  userId?: string;
 }
 
 /**
@@ -314,6 +316,17 @@ export async function getCircleWalletById(walletId: string): Promise<CircleWalle
   } catch {
     return null;
   }
+}
+
+const tokenSymbols = new Map<string, string>();
+
+/** What a Circle token id is ("USDC"). It never changes, so it is asked once. */
+export async function getCircleTokenSymbol(tokenId: string): Promise<string> {
+  const known = tokenSymbols.get(tokenId);
+  if (known) return known;
+  const { token } = await circleGet<{ token: { symbol: string } }>(`/v1/w3s/tokens/${tokenId}`);
+  tokenSymbols.set(tokenId, token.symbol);
+  return token.symbol;
 }
 
 export interface TokenBalance {

@@ -59,6 +59,7 @@ import {
 import { securityRouter } from "./portal-security";
 import { INTERVAL_SECONDS } from "../lib/checkout/complete";
 import { appOrigin } from "../lib/app-url";
+import { NEWEST_FIRST, nextRenewals, pageOf, pageSize, settledTotals } from "../lib/portal/dashboard";
 
 function hmacKey(rawKey: string): string {
   const secret = process.env.PLATFORM_API_SIGNING_SECRET;
@@ -139,6 +140,7 @@ portalRouter.get("/dashboard", async (req, res) => {
     const failedPayments = await withRetry(() =>
       prisma.payment.count({ where: { ...portalScope(req), status: "failed" } }),
     );
+    const renewals = await withRetry(() => nextRenewals(portalScope(req)));
     const merchant = await withRetry(() =>
       prisma.merchant.findUniqueOrThrow({
         where: { id: dbId },
@@ -155,6 +157,7 @@ portalRouter.get("/dashboard", async (req, res) => {
         totalRevenue: Number(revenue._sum.amount ?? 0n),
         plans,
         failedPayments,
+        renewals,
         walletAddress: wallet.address,
         walletType: wallet.type,
         addressVerifiedAt: wallet.verifiedAt?.toISOString() ?? null,
@@ -162,6 +165,20 @@ portalRouter.get("/dashboard", async (req, res) => {
     });
   } catch (e) {
     return serverError(res, "portal/dashboard", e, "We couldn't load your dashboard.");
+  }
+});
+
+// ─── GET /portal/dashboard/chart?source=hosted|rail ───────────────────────────
+//
+// Added up by the database, so the chart covers every payment. The page used to
+// fetch the payments themselves, at most 2,000, and drew the rest as nothing.
+
+portalRouter.get("/dashboard/chart", async (req, res) => {
+  const source = req.query.source === "rail" ? "rail" : "hosted";
+  try {
+    return ok(res, { data: await withRetry(() => settledTotals(portalScope(req), source)) });
+  } catch (e) {
+    return serverError(res, "portal/dashboard/chart", e, "We couldn't load your chart.");
   }
 });
 
@@ -1165,6 +1182,7 @@ portalRouter.get("/rail", async (req, res) => {
             pendingCount: 0,
             failedCount: 0,
             activeMandates: 0,
+            chargeCount: 0,
           },
         },
       });
@@ -1177,6 +1195,7 @@ portalRouter.get("/rail", async (req, res) => {
       pendingCount,
       failedCount,
       activeMandates,
+      chargeCount,
     ] = await Promise.all([
       prisma.mandate.findMany({
         where: { ...portalScope(req) },
@@ -1231,6 +1250,7 @@ portalRouter.get("/rail", async (req, res) => {
       prisma.charge.count({ where: { ...portalScope(req), status: "pending" } }),
       prisma.charge.count({ where: { ...portalScope(req), status: "failed" } }),
       prisma.mandate.count({ where: { ...portalScope(req), status: "active" } }),
+      prisma.charge.count({ where: { ...portalScope(req) } }),
     ]);
 
     /**
@@ -1276,6 +1296,7 @@ portalRouter.get("/rail", async (req, res) => {
           pendingCount,
           failedCount,
           activeMandates,
+          chargeCount,
         },
         mandates: mandates.map((m) => ({
           id: m.mandateId,
@@ -1835,19 +1856,45 @@ portalRouter.post(
   }
 );
 
+// `?status=` picks a tab and `?page=` a page of it. `?summary=1` adds the count
+// for every tab, since a page only ever holds part of the list.
 portalRouter.get("/subscriptions", async (req, res) => {
-  const dbId = (req as PortalRequest).merchantDbId;
+  const take = pageSize(req, 50, 200);
+  const status = typeof req.query.status === "string" ? req.query.status : null;
+  const where = { ...portalScope(req), ...(status ? { status } : {}) };
   try {
+    const total = await prisma.subscription.count({ where });
+    const { page, pages, skip } = pageOf(req, take, total);
+    const byStatus =
+      req.query.summary === "1"
+        ? await prisma.subscription.groupBy({
+            by: ["status"],
+            where: { ...portalScope(req) },
+            _count: { _all: true },
+          })
+        : null;
     const subs = await prisma.subscription.findMany({
-      where: { ...portalScope(req) },
+      where,
       include: {
         plan: { select: { name: true, amount: true } },
         renewalDelegations: { where: { status: "active" }, select: { periodAmount: true } },
       },
-      orderBy: { createdAt: "desc" },
-      take: 50,
+      orderBy: NEWEST_FIRST,
+      skip,
+      take,
     });
     return ok(res, {
+      page,
+      pages,
+      total,
+      ...(byStatus
+        ? {
+            counts: {
+              ...Object.fromEntries(byStatus.map((g) => [g.status, g._count._all])),
+              all: byStatus.reduce((n, g) => n + g._count._all, 0),
+            },
+          }
+        : {}),
       data: subs.map((s) => {
         // Computed, not stored. A raised price can outgrow what a subscriber
         // authorized, and until they approve the new amount nothing is collected
@@ -1885,11 +1932,9 @@ portalRouter.get("/subscriptions", async (req, res) => {
  * Payment history for the signed-in merchant.
  *
  * `?days=N` scopes to the last N days and `?limit=N` raises the row cap. Both
- * exist for the dashboard chart: a flat `take: 100` silently truncates the
- * series once a merchant has more than 100 payments, so the chart would under-
- * report settled value without saying so — and the wider the window, the worse
- * it gets. Callers that pass neither (the Payments table) keep the old
- * behaviour exactly.
+ * existed for the dashboard chart, which now asks /dashboard/chart; `days` stays
+ * for a tab opened before that changed. `?page=` picks a page, and
+ * `?summary=1` adds figures for ALL payments, not just that page.
  */
 // ─── GET /portal/withdrawals ──────────────────────────────────────────────────
 //
@@ -1941,47 +1986,63 @@ portalRouter.get("/withdrawals", async (req, res) => {
 });
 
 portalRouter.get("/payments", async (req, res) => {
-  const dbId = (req as PortalRequest).merchantDbId;
-
   const days = Number(req.query.days);
   const scopedDays = Number.isFinite(days)
     ? Math.min(Math.max(Math.trunc(days), 1), 90)
     : null;
-
-  const limit = Number(req.query.limit);
-  const take = Number.isFinite(limit)
-    ? Math.min(Math.max(Math.trunc(limit), 1), 2000)
-    : 100;
+  const take = pageSize(req, 100, 2000);
+  const where = {
+    ...portalScope(req),
+    // The refund path is retired, so its rows stop being surfaced here. They
+    // stay in the table: 22 of them are real money that really went back.
+    // Excluded at the source so "settled total" cannot quietly inflate.
+    //
+    // The refund TYPE only. The 13 original charges marked status "refunded"
+    // still show, because that is what happened to them.
+    type: { not: "refund" },
+    ...(scopedDays ? { createdAt: { gte: new Date(Date.now() - scopedDays * 86_400_000) } } : {}),
+  };
 
   try {
+    const total = await prisma.payment.count({ where });
+    const { page, pages, skip } = pageOf(req, take, total);
+    const groups =
+      req.query.summary === "1"
+        ? await prisma.payment.groupBy({
+            by: ["status", "type"],
+            where,
+            _count: { _all: true },
+            _sum: { amount: true },
+          })
+        : null;
+    const count = (match: (g: { status: string; type: string }) => boolean) =>
+      (groups ?? []).filter(match).reduce((n, g) => n + g._count._all, 0);
+
     const payments = await prisma.payment.findMany({
-      where: {
-        ...portalScope(req),
-        // The refund path is retired, so its rows stop being surfaced here.
-        // They stay in the table — 22 of them are real money that really went
-        // back during the settlement-window era, and deleting financial history
-        // to tidy a screen is not a trade worth making. Excluding them at the
-        // source instead means no client has to remember to filter, and
-        // "settled total" cannot quietly inflate when one forgets.
-        //
-        // Note this is the refund TYPE only. The 13 original charges marked
-        // status "refunded" still show, because that is what happened to them.
-        type: { not: "refund" },
-        ...(scopedDays
-          ? {
-              createdAt: {
-                gte: new Date(Date.now() - scopedDays * 86_400_000),
-              },
-            }
-          : {}),
-      },
+      where,
       include: {
         subscription: { include: { plan: { select: { name: true } } } },
       },
-      orderBy: { createdAt: "desc" },
+      orderBy: NEWEST_FIRST,
+      skip,
       take,
     });
     return ok(res, {
+      page,
+      pages,
+      total,
+      ...(groups
+        ? {
+            totals: {
+              settled: Number(
+                groups.reduce((n, g) => (g.status === "succeeded" ? n + (g._sum.amount ?? 0n) : n), 0n)
+              ),
+              renewals: count((g) => g.type === "renewal"),
+              initial: count((g) => g.type === "initial"),
+              failed: count((g) => g.status === "failed"),
+            },
+          }
+        : {}),
       data: payments.map((p) => ({
         id: p.paymentId,
         amount: Number(p.amount),

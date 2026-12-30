@@ -10,6 +10,7 @@ import {
   Mono,
   Section,
   StatusTag,
+  shortAddress,
   type Kpi,
 } from "@/components/portal/primitives";
 import { WithdrawPanel } from "./WithdrawPanel";
@@ -18,8 +19,7 @@ const API_URL = import.meta.env.VITE_API_URL ?? "http://localhost:4000";
 
 /** The slice of /portal/rail this screen reads. */
 interface RailSummary {
-  totals: { collected: number; pendingCount: number; failedCount: number; activeMandates: number };
-  charges: Array<{ amount: number; status: string; createdAt: string }>;
+  totals: { collected: number; pendingCount: number; failedCount: number; activeMandates: number; chargeCount?: number };
 }
 
 interface DashboardData {
@@ -27,6 +27,8 @@ interface DashboardData {
   totalRevenue: number;
   plans: number;
   failedPayments: number;
+  /** Due from the earliest renewal onwards, per quarter hour, for about a day. */
+  renewals?: Array<{ at: string; count: number }>;
   walletAddress: string | null;
   walletType: string;
 }
@@ -57,6 +59,7 @@ interface Withdrawal {
   amount: number;
   currency: string;
   state: string;
+  destination: string | null;
   txHash: string | null;
   explorerUrl: string | null;
   createdAt: string;
@@ -81,6 +84,10 @@ interface CrossChainPayout {
   createdAt: string;
 }
 
+/** Circle's states in the words the other rows use. */
+const withdrawalStatus = (state: string) =>
+  /^(COMPLETE|CONFIRMED)$/.test(state) ? "succeeded" : /^(FAILED|DENIED|CANCELLED)$/.test(state) ? "failed" : "processing";
+
 /** One row of the activity table, from any source. */
 type ActivityRow = {
   key: string;
@@ -94,10 +101,10 @@ type ActivityRow = {
   outgoing: boolean;
 };
 
-interface Subscription {
-  id: string;
-  status: string;
-  currentPeriodEnd: string;
+/** Money settled in one quarter hour, added up by the API. */
+interface Settled {
+  createdAt: string;
+  amount: number;
 }
 
 const HOUR_MS = 3_600_000;
@@ -126,24 +133,14 @@ const RANGES: ChartRange[] = [
   { key: "month", label: "30d", heading: "last 30 days", buckets: 30, unit: "day" },
 ];
 
-/** The widest range decides what the chart has to fetch. */
-const MAX_RANGE_DAYS = 30;
-
 /** One bucket of settled value, in USDC micro-units. */
 interface Bar {
   start: Date;
   total: number;
 }
 
-/**
- * Takes the two fields it actually reads rather than a whole Payment, so the
- * rail's Charges can feed the same chart without being cast into a shape
- * they are not.
- */
-function buildChart(
-  payments: Array<{ amount: number; createdAt: string; status: string }>,
-  range: ChartRange
-): Bar[] {
+/** Adds the API's quarter hours into the viewer's own hours or days. */
+function buildChart(settled: Settled[], range: ChartRange): Bar[] {
   const step = range.unit === "hour" ? HOUR_MS : DAY_MS;
 
   // Align to the start of the current hour/day, so buckets land on clean
@@ -159,8 +156,7 @@ function buildChart(
     total: 0,
   }));
 
-  for (const p of payments) {
-    if (p.status !== "succeeded") continue;
+  for (const p of settled) {
     const d = new Date(p.createdAt);
     if (Number.isNaN(d.getTime())) continue;
 
@@ -291,34 +287,20 @@ function CopyButton({ text }: { text: string }) {
   );
 }
 
-/**
- * The next day on which any active subscription renews, with how many renew
- * that day. Derived from subscription period ends rather than a schedule
- * endpoint, so it reflects exactly what the billing engine will pick up.
- */
-function nextRenewalBatch(subs: Subscription[]): { day: Date; count: number } | null {
-  const upcoming = subs
-    .filter((s) => s.status === "active" || s.status === "trialing")
-    .map((s) => new Date(s.currentPeriodEnd))
-    .filter((d) => !Number.isNaN(d.getTime()))
-    .sort((a, b) => a.getTime() - b.getTime());
-
-  const first = upcoming[0];
-  if (!first) return null;
-
-  const dayKey = first.toDateString();
-  return { day: first, count: upcoming.filter((d) => d.toDateString() === dayKey).length };
+/** The first day anything renews, in the viewer's time zone, and how many do. */
+function nextRenewalBatch(renewals: { at: string; count: number }[]): { day: Date; count: number } | null {
+  if (!renewals[0]) return null;
+  const day = new Date(renewals[0].at);
+  const count = renewals
+    .filter((r) => new Date(r.at).toDateString() === day.toDateString())
+    .reduce((n, r) => n + r.count, 0);
+  return { day, count };
 }
 
 export function DashboardPage() {
   const navigate = useNavigate();
   const [data, setData] = useState<DashboardData | null>(null);
-  // Chart rows and the activity list are fetched separately on purpose. The
-  // chart needs every payment in the widest window (a flat cap silently
-  // truncates the series and under-reports settled value); the activity list
-  // needs the newest five REGARDLESS of age, which a windowed query cannot give
-  // it — a merchant quiet for a month would otherwise see "No payments yet".
-  const [chartPayments, setChartPayments] = useState<Payment[]>([]);
+  const [settledRows, setSettledRows] = useState<Settled[]>([]);
   const [recent, setRecent] = useState<Payment[]>([]);
   const [withdrawals, setWithdrawals] = useState<Withdrawal[]>([]);
   const [payouts, setPayouts] = useState<CrossChainPayout[]>([]);
@@ -351,8 +333,8 @@ export function DashboardPage() {
       key: `w_${w.id}`,
       amount: w.amount,
       kind: "withdrawal",
-      status: w.state.toLowerCase(),
-      plan: null,
+      status: withdrawalStatus(w.state),
+      plan: w.destination ? `→ ${shortAddress(w.destination)}` : null,
       createdAt: w.createdAt,
       txHash: w.txHash,
       explorerUrl: w.explorerUrl,
@@ -384,7 +366,6 @@ export function DashboardPage() {
     .slice(0, 5);
 
   const [rangeKey, setRangeKey] = useState<RangeKey>("14d");
-  const [subs, setSubs] = useState<Subscription[]>([]);
   const scope = useScope();
   /**
    * Only fetched in rail scope — a hosted merchant should not pay for a
@@ -401,6 +382,16 @@ export function DashboardPage() {
       .catch(() => { /* the band shows its loading state */ });
     return () => { alive = false; };
   }, [scope]);
+  // The API adds the money up, so the chart covers every payment or charge.
+  useEffect(() => {
+    let alive = true;
+    setSettledRows([]);
+    fetch(`${API_URL}/portal/dashboard/chart?source=${scope === "rail" ? "rail" : "hosted"}`, { credentials: "include" })
+      .then((r) => r.json())
+      .then((json: { data?: Settled[] }) => { if (alive && json.data) setSettledRows(json.data); })
+      .catch(() => { /* the chart degrades to empty */ });
+    return () => { alive = false; };
+  }, [scope]);
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -411,11 +402,6 @@ export function DashboardPage() {
         else setError(json.error?.message ?? "Failed to load dashboard");
       })
       .catch(() => setError("Could not reach the API server"));
-
-    fetch(`${API_URL}/portal/payments?days=${MAX_RANGE_DAYS}&limit=2000`, { credentials: "include" })
-      .then((r) => r.json())
-      .then((json: { data?: Payment[] }) => { if (json.data) setChartPayments(json.data); })
-      .catch(() => { /* the chart degrades to empty */ });
 
     // Only a Circle-held payout wallet produces these; an external wallet
     // moves its own USDC and we never see it, so the list is simply empty and
@@ -430,6 +416,7 @@ export function DashboardPage() {
             amount: Number(w.amount),
             currency: String(w.currency ?? "USDC"),
             state: String(w.state ?? ""),
+            destination: (w.destination as string | null) ?? null,
             txHash: (w.tx_hash as string | null) ?? null,
             explorerUrl: (w.explorer_url as string | null) ?? null,
             createdAt: String(w.created_at),
@@ -464,32 +451,13 @@ export function DashboardPage() {
       .then((r) => r.json())
       .then((json: { data?: Payment[] }) => { if (json.data) setRecent(json.data); })
       .catch(() => { /* the activity table degrades to empty */ });
-
-    fetch(`${API_URL}/portal/subscriptions`, { credentials: "include" })
-      .then((r) => r.json())
-      .then((json: { data?: Subscription[] }) => { if (json.data) setSubs(json.data); })
-      .catch(() => { /* the renewal panel degrades to empty */ });
   }, []);
 
   const range = RANGES.find((r) => r.key === rangeKey) ?? RANGES[2]!;
-  // Every range is derived from the one 30-day fetch, so switching is instant
-  // and never shows a loading state — and each is real data for its own window,
-  // not a rescale of the 14-day series.
-  /**
-   * The series is this scope's money: settled Payments on hosted, settled
-   * rail Charges on the rail. Same shape — amount plus a timestamp — so one
-   * chart serves both rather than two that drift apart.
-   */
-  const series = useMemo(
-    () =>
-      scope === "rail"
-        ? (rail?.charges ?? [])
-        : chartPayments,
-    [scope, rail, chartPayments]
-  );
-  const bars = useMemo(() => buildChart(series, range), [series, range]);
+  // Every range comes from the one fetch, so switching is instant.
+  const bars = useMemo(() => buildChart(settledRows, range), [settledRows, range]);
   const settled = useMemo(() => bars.reduce((n, b) => n + b.total, 0), [bars]);
-  const batch = useMemo(() => nextRenewalBatch(subs), [subs]);
+  const batch = useMemo(() => nextRenewalBatch(data?.renewals ?? []), [data]);
 
   // "Subscription revenue" rather than "Total revenue": this is a Payment
   // aggregate and a rail charge writes a Charge, so the word total stopped being
@@ -509,7 +477,7 @@ export function DashboardPage() {
       ? [
           { label: "Collected", value: (rail.totals.collected / 1_000_000).toFixed(2), unit: "USDC" },
           { label: "Active mandates", value: String(rail.totals.activeMandates) },
-          { label: "Charges", value: String(rail.charges.length) },
+          { label: "Charges", value: String(rail.totals.chargeCount ?? 0) },
           { label: "Failed charges", value: String(rail.totals.failedCount), accent: rail.totals.failedCount > 0 },
         ]
       : []

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useState } from "react";
 import { Link } from "react-router-dom";
 import { PageHeader } from "@/components/portal/PageHeader";
 import {
@@ -6,12 +6,12 @@ import {
   ErrorNote,
   KpiBand,
   Mono,
+  Pager,
   Section,
   StatusTag,
   TableSkeleton,
 } from "@/components/portal/primitives";
-
-const API_URL = import.meta.env.VITE_API_URL ?? "http://localhost:4000";
+import { usePagedList } from "@/lib/usePagedList";
 
 interface Payment {
   id: string;
@@ -22,6 +22,14 @@ interface Payment {
   planName: string | null;
   txHash: string | null;
   createdAt: string;
+}
+
+/** Figures for every payment, not only the rows loaded so far. */
+interface Totals {
+  settled: number;
+  renewals: number;
+  initial: number;
+  failed: number;
 }
 
 const TYPE_LABELS: Record<string, string> = {
@@ -51,32 +59,17 @@ function TxHash({ hash }: { hash: string }) {
 }
 
 export function PaymentsPage() {
-  const [payments, setPayments] = useState<Payment[] | null>(null);
-  const [error, setError] = useState("");
-
-  useEffect(() => {
-    fetch(`${API_URL}/portal/payments`, { credentials: "include" })
-      .then((r) => r.json())
-      .then((json: { data?: Payment[]; error?: { message?: string } }) => {
-        if (json.data) setPayments(json.data);
-        else setError(json.error?.message ?? "Failed to load payments");
-      })
-      .catch(() => setError("Could not reach the API server"));
-  }, []);
-
-  const kpis = useMemo(() => {
-    const rows = payments ?? [];
-    const settled = rows
-      .filter((p) => p.status === "succeeded")
-      .reduce((sum, p) => sum + p.amount, 0);
-    const failed = rows.filter((p) => p.status === "failed").length;
-    return [
-      { label: "Settled total", value: (settled / 1_000_000).toFixed(2), unit: "USDC" },
-      { label: "Renewals", value: String(rows.filter((p) => p.type === "renewal").length) },
-      { label: "Failed", value: String(failed), accent: failed > 0 },
-      { label: "First charges", value: String(rows.filter((p) => p.type === "initial").length) },
-    ];
-  }, [payments]);
+  const list = usePagedList<Payment, { totals: Totals }>("/portal/payments", "Failed to load payments");
+  const { rows: payments, error } = list;
+  const totals = list.summary?.totals;
+  const kpis = totals
+    ? [
+        { label: "Settled total", value: (totals.settled / 1_000_000).toFixed(2), unit: "USDC" },
+        { label: "Renewals", value: String(totals.renewals) },
+        { label: "Failed", value: String(totals.failed), accent: totals.failed > 0 },
+        { label: "First charges", value: String(totals.initial) },
+      ]
+    : [];
 
   return (
     <>
@@ -86,7 +79,7 @@ export function PaymentsPage() {
         <ErrorNote>{error}</ErrorNote>
       ) : (
         <>
-          <KpiBand items={kpis} loading={payments === null} size={34} />
+          <KpiBand items={kpis} loading={!totals} size={34} />
 
           {/* This ledger is Payment rows: subscriptions Sweep bills on a schedule.
               A rail charge is a Charge and is deliberately not merged in — see the
@@ -144,6 +137,7 @@ export function PaymentsPage() {
                 </table>
               </div>
             )}
+            <Pager {...list.pager} />
           </Section>
         </>
       )}

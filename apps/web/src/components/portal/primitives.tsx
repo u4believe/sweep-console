@@ -334,3 +334,60 @@ export function Mono({ children, size = 12 }: { children: ReactNode; size?: numb
 export function shortAddress(address: string): string {
   return address.length >= 10 ? `${address.slice(0, 6)}…${address.slice(-4)}` : address;
 }
+
+/** First, last, and the pages around this one. 0 stands for a gap. */
+function pageNumbers(page: number, pages: number): number[] {
+  const near = [1, page - 1, page, page + 1, pages].filter((n) => n >= 1 && n <= pages);
+  return [...new Set(near)].flatMap((n, i, all) => {
+    const skipped = i > 0 ? n - all[i - 1]! - 1 : 0;
+    // A gap hiding a single page is no shorter than that page's number.
+    return skipped === 0 ? [n] : skipped === 1 ? [n - 1, n] : [0, n];
+  });
+}
+
+/** Under a paged table. Renders nothing when everything fits on one page. */
+export function Pager({
+  page,
+  pages,
+  total,
+  pageSize,
+  loading,
+  error,
+  onPage,
+}: {
+  page: number;
+  pages: number;
+  total: number;
+  pageSize: number;
+  loading: boolean;
+  error: string;
+  onPage: (page: number) => void;
+}) {
+  if (pages <= 1) return null;
+  const button = (label: string, to: number, on = false) => (
+    <button
+      key={label}
+      type="button"
+      className={on ? "btn btn-primary" : "btn btn-ghost"}
+      aria-current={on ? "page" : undefined}
+      aria-label={/^\d/.test(label) ? `Page ${label}` : undefined}
+      disabled={loading || to < 1 || to > pages}
+      onClick={() => { if (!on) onPage(to); }}
+      style={{ fontSize: 13, minWidth: 34, padding: "6px 10px" }}
+    >
+      {label}
+    </button>
+  );
+  return (
+    <nav className="flex flex-wrap items-center" aria-label="Pages" style={{ gap: 4, paddingTop: 18 }}>
+      <span style={{ fontSize: 12, color: "var(--color-neutral-700)", marginRight: "auto" }} role={error ? "alert" : undefined}>
+        {error || `${(page - 1) * pageSize + 1}–${Math.min(page * pageSize, total)} of ${total}`}
+      </span>
+      {button("Previous", page - 1)}
+      {pageNumbers(page, pages).map((n, i) =>
+        n === 0 ? <span key={`gap${i}`} style={{ padding: "0 4px" }}>…</span> : button(String(n), n, n === page)
+      )}
+      {button("Next", page + 1)}
+    </nav>
+  );
+}

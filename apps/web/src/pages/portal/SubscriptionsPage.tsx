@@ -1,17 +1,17 @@
-import { useEffect, useMemo, useState } from "react";
+import { useState } from "react";
 import { PageHeader } from "@/components/portal/PageHeader";
 import {
   EmptyNote,
   ErrorNote,
   FilterTabs,
   Mono,
+  Pager,
   Section,
   StatusTag,
   TableSkeleton,
   shortAddress,
 } from "@/components/portal/primitives";
-
-const API_URL = import.meta.env.VITE_API_URL ?? "http://localhost:4000";
+import { usePagedList } from "@/lib/usePagedList";
 
 interface Subscription {
   id: string;
@@ -39,30 +39,14 @@ const FILTERS: { id: Filter; label: string }[] = [
 ];
 
 export function SubscriptionsPage() {
-  const [subs, setSubs] = useState<Subscription[] | null>(null);
-  const [error, setError] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
-
-  useEffect(() => {
-    fetch(`${API_URL}/portal/subscriptions`, { credentials: "include" })
-      .then((r) => r.json())
-      .then((json: { data?: Subscription[]; error?: { message?: string } }) => {
-        if (json.data) setSubs(json.data);
-        else setError(json.error?.message ?? "Failed to load subscriptions");
-      })
-      .catch(() => setError("Could not reach the API server"));
-  }, []);
-
-  const counts = useMemo(() => {
-    const c: Record<string, number> = { all: subs?.length ?? 0 };
-    for (const s of subs ?? []) c[s.status] = (c[s.status] ?? 0) + 1;
-    return c;
-  }, [subs]);
-
-  const shown = useMemo(
-    () => (filter === "all" ? subs ?? [] : (subs ?? []).filter((s) => s.status === filter)),
-    [subs, filter]
+  // The API filters and counts: this page only ever holds part of the list.
+  const list = usePagedList<Subscription, { counts: Record<string, number> }>(
+    filter === "all" ? "/portal/subscriptions" : `/portal/subscriptions?status=${filter}`,
+    "Failed to load subscriptions"
   );
+  const { rows: subs, error } = list;
+  const counts = list.summary?.counts;
 
   return (
     <>
@@ -73,7 +57,7 @@ export function SubscriptionsPage() {
       ) : (
         <>
           <FilterTabs
-            tabs={FILTERS.map((f) => ({ ...f, count: counts[f.id] ?? 0 }))}
+            tabs={FILTERS.map((f) => ({ ...f, count: counts ? counts[f.id] ?? 0 : undefined }))}
             active={filter}
             onSelect={setFilter}
           />
@@ -81,7 +65,7 @@ export function SubscriptionsPage() {
           <Section bordered={false}>
             {subs === null ? (
               <TableSkeleton cols={6} />
-            ) : shown.length === 0 ? (
+            ) : subs.length === 0 ? (
               <EmptyNote
                 title={filter === "all" ? "No subscriptions yet." : `No ${FILTERS.find((f) => f.id === filter)?.label.toLowerCase()} subscriptions.`}
                 hint={filter === "all" ? "Subscribers appear here once they complete checkout." : undefined}
@@ -100,7 +84,7 @@ export function SubscriptionsPage() {
                     </tr>
                   </thead>
                   <tbody>
-                    {shown.map((sub) => (
+                    {subs.map((sub) => (
                       <tr key={sub.id}>
                         <td>
                           <p className="m-0">{sub.email ?? "—"}</p>
@@ -132,6 +116,7 @@ export function SubscriptionsPage() {
                 </table>
               </div>
             )}
+            <Pager {...list.pager} />
           </Section>
         </>
       )}
