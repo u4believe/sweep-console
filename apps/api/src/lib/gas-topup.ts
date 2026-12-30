@@ -63,7 +63,9 @@ import { submitTransaction, SubmissionUnconfirmedError } from "./chain/submissio
  * fee, plus the L1 data fee on OP-stack chains — not what the upgrade really
  * spends, so these are deliberately generous. The upgrade itself (21k base,
  * ~25k for the authorization, plus a two-call batch) uses ~80–120k gas.
- *   - Arbitrum folds L1 cost into gas UNITS, so its limits run far higher.
+ *   - Arbitrum folds L1 cost into gas UNITS, so its limit moves with L1 and is
+ *     kept higher. Measured live on 2026-12-30: limit 63,859, used 42,469. At
+ *     1.2M we sent 9.6x what MetaMask asked for; 400k sends about 3x, as on Base.
  *   - Monad charges the full gas LIMIT rather than gas used, so the limit is
  *     what has to be covered.
  * Whatever the upgrade does not spend stays in the payer's wallet.
@@ -71,7 +73,7 @@ import { submitTransaction, SubmissionUnconfirmedError } from "./chain/submissio
 const GAS_UNITS: Record<string, bigint> = {
   base: 250_000n,
   optimism: 250_000n,
-  arbitrum: 1_200_000n,
+  arbitrum: 400_000n,
   monad: 1_500_000n,
 };
 /** Flat allowance for the L1 data fee on OP-stack chains, in wei. */
