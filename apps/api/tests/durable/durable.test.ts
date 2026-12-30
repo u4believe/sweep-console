@@ -2,6 +2,7 @@
 // Run through run.sh, which supplies a disposable database and chain.
 
 import http from "node:http";
+import { createHmac } from "node:crypto";
 import assert from "node:assert/strict";
 import { createTestClient, http as rpc, publicActions, walletActions, type Hex } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
@@ -69,7 +70,7 @@ async function main() {
     PLATFORM_PRIVATE_KEY: KEYS[0], RENEWAL_DELEGATE_PRIVATE_KEY: KEYS[1], EXTERNAL_RELAYER_PRIVATE_KEY: KEYS[0],
     PLATFORM_TREASURY_ADDRESS: "0x2222222222222222222222222222222222222222",
     PLATFORM_FEE_BPS: "100", DIRECT_SETTLEMENT_ENABLED: "true", DELEGATE_7702_ENABLED: "true",
-    PLATFORM_API_SIGNING_SECRET: "test", JWT_SECRET: "test",
+    PLATFORM_API_SIGNING_SECRET: "test", JWT_SECRET: "test", TOTP_ENCRYPTION_KEY: "11".repeat(32),
   });
 
   const { prisma } = await import("../../src/lib/prisma");
@@ -378,6 +379,58 @@ async function main() {
     await enqueue(prisma, "charge.execute", { chargeDbId: "x" }, "waiting");
     assert.equal(await checkQueueIsMoving("settlement"), 0);
     assert.equal(await checkQueueIsMoving("settlement", new Date(Date.now() + 6 * 60_000)), 1);
+  });
+  // How many of `n` tries sent together ended each way: "ok", or the status refused with.
+  const together = async (n: number, go: (i: number) => Promise<unknown>) => {
+    const out: Record<string, number> = {};
+    for (const r of await Promise.allSettled([...Array(n)].map((_, i) => go(i)))) {
+      const k = r.status === "fulfilled" ? "ok" : String((r.reason as { httpStatus?: number; status?: number }).httpStatus ?? (r.reason as { status?: number }).status ?? r.reason);
+      out[k] = (out[k] ?? 0) + 1;
+    }
+    return out;
+  };
+  const sign = (s: string) => createHmac("sha256", "test").update(s).digest("hex");
+  const soon = () => new Date(Date.now() + 60_000);
+  test("guesses at an emailed code sent together still get five, and a code works once", async () => {
+    const { verifyEmailOtp } = await import("../../src/lib/checkout/identity");
+    const { verifyStepUp } = await import("../../src/lib/portal/stepup");
+    const email = "otp@example.test";
+    const fresh = () => prisma.checkoutOtp.create({ data: { email, codeHash: sign(`${email}:123456`), expiresAt: soon() } });
+    await fresh();
+    assert.deepEqual(await together(30, () => verifyEmailOtp(email, "000000")), { 401: 5, 429: 25 });
+    assert.deepEqual(await together(1, () => verifyEmailOtp(email, "123456")), { 429: 1 });
+    await prisma.checkoutOtp.deleteMany(); await fresh();
+    assert.equal((await together(4, () => verifyEmailOtp(email, "123456"))).ok, 1);
+
+    const action = "plan.delete" as const;
+    const purpose = `email:${action}`;
+    const challenge = () => prisma.merchantChallenge.create({ data: { merchantId: merchant.id, purpose, codeHash: sign(`${merchant.id}:${purpose}:123456`), expiresAt: soon() } });
+    const tryCode = (code: string) => verifyStepUp({ merchantDbId: merchant.id, action, method: "email", code });
+    await challenge();
+    assert.deepEqual(await together(30, () => tryCode("000000")), { 401: 5, 429: 25 });
+    await prisma.merchantChallenge.deleteMany(); await challenge();
+    assert.equal((await together(4, () => tryCode("123456"))).ok, 1);
+    await prisma.merchantChallenge.deleteMany();
+  });
+  test("authenticator guesses keep their limit, and a recovery code works once", async () => {
+    const { authenticator } = await import("otplib");
+    const s = await import("../../src/lib/portal/stepup");
+    const { secret } = await s.beginTotpEnrolment(merchant.id, merchant.email);
+    const recovery = await s.confirmTotpEnrolment(merchant.id, authenticator.generate(secret));
+    const action = "plan.delete" as const;
+    const go = (method: "totp" | "recovery", code: string) => s.verifyStepUp({ merchantDbId: merchant.id, action, method, code });
+    const right = authenticator.generate(secret);
+    assert.equal((await together(6, () => go("totp", right))).ok, 1);
+    assert.equal((await together(6, () => go("recovery", recovery[0]!))).ok, 1);
+    // Different codes together: neither may bring the other back.
+    await together(2, (i) => go("recovery", recovery[1 + i]!));
+    for (const c of [recovery[1]!, recovery[2]!]) await together(1, () => go("recovery", c));
+    assert.equal((await prisma.merchant.findUniqueOrThrow({ where: { id: merchant.id } })).recoveryCodes.length, 7);
+    let wrong = 0;
+    for (let i = 0; i < 12; i++) wrong += (await together(5, () => go("totp", "abcdef")))["401"] ?? 0;
+    assert.equal(wrong, 8);
+    assert.deepEqual(await together(1, () => go("totp", authenticator.generate(secret))), { 429: 1 });
+    await s.disableTotp(merchant.id); await prisma.merchantChallenge.deleteMany();
   });
   test("events stopping is noticed, late webhooks included", async () => {
     const { checkQueueIsMoving } = await import("../../src/lib/jobs/watch");

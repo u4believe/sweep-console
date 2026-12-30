@@ -419,45 +419,82 @@ async function verifyEmailCode(merchantDbId: string, action: StepUpAction, code:
   });
   if (!challenge) throw new StepUpError("No code was sent for this action. Request one.", 409);
   if (challenge.expiresAt < new Date()) throw new StepUpError("That code has expired. Request a new one.", 410);
-  if (challenge.attempts >= CODE_MAX_ATTEMPTS) throw new StepUpError("Too many attempts. Request a new code.", 429);
+
+  // Counted before it is checked, or guesses sent together all pass the limit.
+  const counted = await prisma.merchantChallenge.updateMany({
+    where: { id: challenge.id, consumedAt: null, attempts: { lt: CODE_MAX_ATTEMPTS } },
+    data: { attempts: { increment: 1 } },
+  });
+  if (counted.count === 0) throw new StepUpError("Too many attempts. Request a new code.", 429);
 
   if (!equalHex(challenge.codeHash, hmac(`${merchantDbId}:${purpose}:${code}`))) {
-    await prisma.merchantChallenge.update({ where: { id: challenge.id }, data: { attempts: { increment: 1 } } });
     throw new StepUpError("Incorrect code.", 401);
   }
-  await prisma.merchantChallenge.update({ where: { id: challenge.id }, data: { consumedAt: new Date() } });
+  const used = await prisma.merchantChallenge.updateMany({
+    where: { id: challenge.id, consumedAt: null },
+    data: { consumedAt: new Date() },
+  });
+  if (used.count === 0) throw new StepUpError("That code was already used. Request a new one.", 409);
 }
 
-async function verifyTotpCode(merchantDbId: string, code: string): Promise<void> {
-  const merchant = await prisma.merchant.findUniqueOrThrow({
+type Tx = Parameters<Parameters<typeof prisma.$transaction>[0]>[0];
+
+/**
+ * Check one authenticator or recovery code at a time per account.
+ *
+ * Their limits and single use span several rows, so one conditional update
+ * cannot hold them. A second check arriving meanwhile is turned away rather
+ * than queued: a person never notices, and a flood cannot tie up connections.
+ *
+ * `check` RETURNS a refusal instead of throwing it, because a throw would undo
+ * the failure it has just recorded.
+ */
+async function oneAtATime(merchantDbId: string, check: (tx: Tx) => Promise<StepUpError | null>): Promise<void> {
+  const refusal = await prisma.$transaction(async (tx) => {
+    const [lock] = await tx.$queryRaw<{ got: boolean }[]>`
+      SELECT pg_try_advisory_xact_lock(hashtextextended(${`stepup:${merchantDbId}`}, 0)) AS got`;
+    if (!lock?.got) return new StepUpError("Another code is being checked. Try again in a moment.", 429);
+    return check(tx);
+  });
+  if (refusal) throw refusal;
+}
+
+const verifyTotpCode = (merchantDbId: string, code: string) =>
+  oneAtATime(merchantDbId, (tx) => checkTotpCode(tx, merchantDbId, code));
+
+const verifyRecoveryCode = (merchantDbId: string, code: string) =>
+  oneAtATime(merchantDbId, (tx) => checkRecoveryCode(tx, merchantDbId, code));
+
+async function checkTotpCode(tx: Tx, merchantDbId: string, code: string): Promise<StepUpError | null> {
+  const merchant = await tx.merchant.findUniqueOrThrow({
     where: { id: merchantDbId },
     select: { totpSecret: true, totpConfirmedAt: true },
   });
   if (!merchant.totpSecret || !merchant.totpConfirmedAt) {
-    throw new StepUpError("No authenticator is set up on this account.", 409);
+    return new StepUpError("No authenticator is set up on this account.", 409);
   }
 
   // TOTP has no server-side row to count against, so failures are throttled on
   // a rolling window of their own — otherwise six digits is a short guess.
-  const throttle = await currentThrottle(merchantDbId);
+  const throttle = await currentThrottle(tx, merchantDbId);
   if (throttle && throttle.attempts >= TOTP_MAX_FAILURES) {
-    throw new StepUpError("Too many incorrect codes. Try again in a few minutes.", 429);
+    return new StepUpError("Too many incorrect codes. Try again in a few minutes.", 429);
   }
 
   if (!authenticator.verify({ token: code, secret: decryptSecret(merchant.totpSecret) })) {
-    await recordTotpFailure(merchantDbId, throttle?.id);
-    throw new StepUpError("Incorrect code.", 401);
+    await recordTotpFailure(tx, merchantDbId, throttle?.id);
+    return new StepUpError("Incorrect code.", 401);
   }
 
   // A TOTP code stays valid for the rest of its window (and one either side),
   // so burn it: an observer who reads it over a shoulder gets one use, not two.
   const usedPurpose = "totp-used";
   const usedHash = hmac(`${merchantDbId}:totp:${code}`);
-  const alreadyUsed = await prisma.merchantChallenge.findFirst({
+  const alreadyUsed = await tx.merchantChallenge.findFirst({
     where: { merchantId: merchantDbId, purpose: usedPurpose, codeHash: usedHash, expiresAt: { gt: new Date() } },
   });
-  if (alreadyUsed) throw new StepUpError("That code was already used. Wait for your app's next code.", 401);
-  await prisma.merchantChallenge.create({
+  if (alreadyUsed) return new StepUpError("That code was already used. Wait for your app's next code.", 401);
+  await tx.merchantChallenge.create({
     data: {
       merchantId: merchantDbId,
       purpose: usedPurpose,
@@ -466,10 +503,11 @@ async function verifyTotpCode(merchantDbId: string, code: string): Promise<void>
       consumedAt: new Date(),
     },
   });
+  return null;
 }
 
-async function verifyRecoveryCode(merchantDbId: string, code: string): Promise<void> {
-  const merchant = await prisma.merchant.findUniqueOrThrow({
+async function checkRecoveryCode(tx: Tx, merchantDbId: string, code: string): Promise<StepUpError | null> {
+  const merchant = await tx.merchant.findUniqueOrThrow({
     where: { id: merchantDbId },
     select: { recoveryCodes: true, totpConfirmedAt: true },
   });
@@ -480,28 +518,29 @@ async function verifyRecoveryCode(merchantDbId: string, code: string): Promise<v
   // a previous enrolment would still satisfy a totp-only action on an account
   // with no authenticator at all.
   if (!merchant.totpConfirmedAt) {
-    throw new StepUpError("No authenticator is set up on this account.", 409);
+    return new StepUpError("No authenticator is set up on this account.", 409);
   }
   const wanted = hmac(`recovery:${merchantDbId}:${code.toLowerCase()}`);
   const remaining = merchant.recoveryCodes.filter((stored) => !equalHex(stored, wanted));
-  if (remaining.length === merchant.recoveryCodes.length) throw new StepUpError("That recovery code isn't valid.", 401);
+  if (remaining.length === merchant.recoveryCodes.length) return new StepUpError("That recovery code isn't valid.", 401);
   // Single use: consumed by removal, so a printed sheet cannot be replayed.
-  await prisma.merchant.update({ where: { id: merchantDbId }, data: { recoveryCodes: remaining } });
+  await tx.merchant.update({ where: { id: merchantDbId }, data: { recoveryCodes: remaining } });
+  return null;
 }
 
-async function currentThrottle(merchantDbId: string) {
-  return prisma.merchantChallenge.findFirst({
+async function currentThrottle(tx: Tx, merchantDbId: string) {
+  return tx.merchantChallenge.findFirst({
     where: { merchantId: merchantDbId, purpose: "throttle:totp", expiresAt: { gt: new Date() } },
     orderBy: { createdAt: "desc" },
   });
 }
 
-async function recordTotpFailure(merchantDbId: string, existingId?: string): Promise<void> {
+async function recordTotpFailure(tx: Tx, merchantDbId: string, existingId?: string): Promise<void> {
   if (existingId) {
-    await prisma.merchantChallenge.update({ where: { id: existingId }, data: { attempts: { increment: 1 } } });
+    await tx.merchantChallenge.update({ where: { id: existingId }, data: { attempts: { increment: 1 } } });
     return;
   }
-  await prisma.merchantChallenge.create({
+  await tx.merchantChallenge.create({
     data: {
       merchantId: merchantDbId,
       purpose: "throttle:totp",

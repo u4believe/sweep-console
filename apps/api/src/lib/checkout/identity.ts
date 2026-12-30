@@ -60,18 +60,27 @@ export async function verifyEmailOtp(emailRaw: string, code: string): Promise<st
   });
   if (!otp) throw new OtpError("No code was requested for this email.", 409);
   if (otp.expiresAt < new Date()) throw new OtpError("This code has expired. Request a new one.", 410);
-  if (otp.attempts >= OTP_MAX_ATTEMPTS) throw new OtpError("Too many attempts. Request a new code.", 429);
+
+  // Count the guess before looking at it. Checked first and counted after, a
+  // burst of guesses sent together all saw room for one more.
+  const counted = await prisma.checkoutOtp.updateMany({
+    where: { id: otp.id, consumedAt: null, attempts: { lt: OTP_MAX_ATTEMPTS } },
+    data: { attempts: { increment: 1 } },
+  });
+  if (counted.count === 0) throw new OtpError("Too many attempts. Request a new code.", 429);
 
   const expected = Buffer.from(otp.codeHash, "hex");
   const provided = Buffer.from(hmac(`${email}:${code.trim()}`), "hex");
   const ok = expected.length === provided.length && timingSafeEqual(expected, provided);
 
-  if (!ok) {
-    await prisma.checkoutOtp.update({ where: { id: otp.id }, data: { attempts: { increment: 1 } } });
-    throw new OtpError("Incorrect code.", 401);
-  }
+  if (!ok) throw new OtpError("Incorrect code.", 401);
 
-  await prisma.checkoutOtp.update({ where: { id: otp.id }, data: { consumedAt: new Date() } });
+  // Whoever flips this from null used the code; it works once.
+  const used = await prisma.checkoutOtp.updateMany({
+    where: { id: otp.id, consumedAt: null },
+    data: { consumedAt: new Date() },
+  });
+  if (used.count === 0) throw new OtpError("This code was already used. Request a new one.", 409);
 
   // The per-merchant customer is created at checkout completion (resolveCheckoutCustomer),
   // which has the merchant context. The token below proves email ownership.
