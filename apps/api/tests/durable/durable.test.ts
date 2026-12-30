@@ -432,6 +432,22 @@ async function main() {
     assert.deepEqual(await together(1, () => go("totp", authenticator.generate(secret))), { 429: 1 });
     await s.disableTotp(merchant.id); await prisma.merchantChallenge.deleteMany();
   });
+  test("a caller's address comes from the proxy, never from the caller", async () => {
+    const { clientIp } = await import("../../src/lib/client-ip");
+    const from = (headers: Record<string, string>, hostname = "api.sweepconsole.xyz") =>
+      clientIp({ headers, hostname, ip: "10.0.0.9", socket: {} } as never);
+    // Off Railway nothing overwrites these headers, so neither is believed.
+    assert.equal(from({ "x-real-ip": "198.51.100.1", "cf-connecting-ip": "198.51.100.2" }), "10.0.0.9");
+    process.env.RAILWAY_REPLICA_ID = "x";
+    try {
+      assert.equal(from({ "x-real-ip": "203.0.113.5" }), "203.0.113.5");
+      assert.equal(from({ "x-real-ip": "203.0.113.5", "cf-connecting-ip": "198.51.100.2" }), "203.0.113.5");
+      assert.equal(from({ "x-real-ip": "104.16.1.1", "cf-connecting-ip": "198.51.100.2" }), "198.51.100.2");
+      assert.equal(from({ "x-real-ip": "2606:4700::1", "cf-connecting-ip": "2001:db8::1" }), "2001:db8::1");
+      assert.equal(from({ "x-real-ip": "104.16.1.1", "cf-connecting-ip": "198.51.100.2" }, "x.up.railway.app"), "104.16.1.1");
+      assert.equal(from({ "x-real-ip": "1.1.1.1, 2.2.2.2" }), "10.0.0.9");
+    } finally { delete process.env.RAILWAY_REPLICA_ID; }
+  });
   test("two API copies share one count, and a database outage does not unlimit it", async () => {
     const { SharedStore } = await import("../../src/middleware/sharedStore");
     const opts = { windowMs: 60_000 } as never;
